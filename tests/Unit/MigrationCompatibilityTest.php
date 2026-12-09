@@ -7,7 +7,9 @@ use Illuminate\Support\Facades\Schema;
 
 it('rolls dashboard indexes back independently of the maintenance findings', function (): void {
     expect(Artisan::call('migrate'))->toBe(0);
-    $tables = collect(Schema::getTables())->pluck('name')->filter(fn (string $name): bool => str_starts_with($name, 'filoquent_'))->sort()->values()->all();
+    $tables = collect(Schema::getTableListing(Schema::getCurrentSchemaName(), schemaQualified: false))
+        ->filter(fn (string $name): bool => str_starts_with($name, 'filoquent_'))
+        ->sort()->values()->all();
     expect($tables)->toBe(['filoquent_assetless', 'filoquent_quarantine'])
         ->and(Schema::hasIndex('filoquent_quarantine', ['route', 'next_check_on', 'id']))->toBeTrue()
         ->and(Schema::hasIndex('filoquent_quarantine', ['route', 'last_absent_on', 'checks', 'first_absent_at', 'id']))->toBeTrue()
