@@ -18,6 +18,10 @@ final class ManagedIndex
 {
     public static function register(): void
     {
+        $addIndex = self::addIndex(...);
+        $dropIndex = self::dropIndex(...);
+        $mysqlLayout = self::mysqlLayout(...);
+
         Blueprint::macro('filoquent', function (string $column): ColumnDefinition {
             /** @var Blueprint $this */
             $definition = $this->json($column);
@@ -30,52 +34,91 @@ final class ManagedIndex
             return $definition;
         });
 
-        Blueprint::macro('indexFiloquentColumn', function (string $column): void {
+        Blueprint::macro('indexFiloquentColumn', function (string $column) use ($addIndex, $mysqlLayout): void {
             /** @var Blueprint $this */
             $table = $this->getTable();
             $name = ManagedIndex::indexName($this->connection, $table, $column);
             $expression = '('.ManagedIndex::expression($this->connection, $column).')';
             $grammar = $this->connection->getQueryGrammar();
+            $mysql = $this->connection->getDriverName() === 'mysql';
 
-            $queued = array_any($this->getCommands(), static function (Fluent $command) use ($name, $expression, $grammar): bool {
+            $queued = array_any($this->getCommands(), static function (Fluent $command) use ($name, $expression, $grammar, $mysql): bool {
                 $part = $command->get('columns.0');
 
                 return $command->get('name') === 'index' && $command->get('index') === $name
-                    && $command->get('columns.1') === null && $part instanceof Expression && $part->getValue($grammar) === $expression;
+                    && $command->get('columns.1') === null
+                    && ($mysql ? $part === $name : $part instanceof Expression && $part->getValue($grammar) === $expression);
             });
 
-            if ($queued || (! $this->creating() && ManagedIndex::ready($this->connection, $table, $column))) {
+            if ($queued) {
                 return;
             }
 
-            $this->rawIndex($expression, $name);
+            if ($mysql) {
+                $layout = $this->creating() ? null : $mysqlLayout($this->connection, $table, $column);
+
+                if ($layout?->indexed) {
+                    return;
+                }
+
+                if ($layout?->preview) {
+                    $this->dropIndex($name);
+                }
+                $addIndex($this, $this->connection, $column, $layout->column ?? false);
+            } elseif ($this->creating() || ! ManagedIndex::ready($this->connection, $table, $column)) {
+                $addIndex($this, $this->connection, $column);
+            }
         });
 
-        Blueprint::macro('dropFiloquentColumn', function (string $column): void {
+        Blueprint::macro('dropFiloquentColumn', function (string $column) use ($dropIndex): void {
             /** @var Blueprint $this */
-            $table = $this->getTable();
-
-            if (ManagedIndex::supports($this->connection) && ManagedIndex::ready($this->connection, $table, $column)) {
-                $this->dropIndex(ManagedIndex::indexName($this->connection, $table, $column));
-            }
-
+            $dropIndex($this, $this->connection, $column);
             $this->dropColumn($column);
         });
 
-        Blueprint::macro('renameFiloquentColumn', function (string $from, string $to): void {
+        Blueprint::macro('renameFiloquentColumn', function (string $from, string $to) use ($addIndex, $dropIndex): void {
             /** @var Blueprint $this */
-            $table = $this->getTable();
-            $name = ManagedIndex::indexName($this->connection, $table, $from);
+            $dropIndex($this, $this->connection, $from);
+            $this->renameColumn($from, $to);
+            $addIndex($this, $this->connection, $to);
+        });
+    }
 
-            // A beta column may have no lookup index yet.
-            if (ManagedIndex::ready($this->connection, $table, $from)) {
-                $this->dropIndex($name);
+    private static function addIndex(Blueprint $blueprint, Connection $connection, string $column, bool $hasVirtualColumn = false): void
+    {
+        $name = self::indexName($connection, $blueprint->getTable(), $column);
+        $expression = self::expression($connection, $column);
+
+        if ($connection->getDriverName() === 'mysql') {
+            if (! $hasVirtualColumn) {
+                $blueprint->string($name, 36)->charset('ascii')->virtualAs($expression)->invisible();
+            }
+            $blueprint->index($name, $name);
+
+            return;
+        }
+
+        $blueprint->rawIndex('('.$expression.')', $name);
+    }
+
+    private static function dropIndex(Blueprint $blueprint, Connection $connection, string $column): void
+    {
+        $table = $blueprint->getTable();
+        $name = self::indexName($connection, $table, $column);
+
+        if ($connection->getDriverName() === 'mysql') {
+            $layout = self::mysqlLayout($connection, $table, $column);
+
+            if ($layout->indexed || $layout->preview) {
+                $blueprint->dropIndex($name);
             }
 
-            $this->renameColumn($from, $to);
-            $newName = ManagedIndex::indexName($this->connection, $table, $to);
-            $this->rawIndex('('.ManagedIndex::expression($this->connection, $to).')', $newName);
-        });
+            if ($layout->column) {
+                $blueprint->dropColumn($name);
+            }
+        } elseif (self::supports($connection) && self::ready($connection, $table, $column)) {
+            $blueprint->dropIndex($name);
+        }
     }
 
     public static function supports(Connection $connection): bool
@@ -137,7 +180,7 @@ final class ManagedIndex
     public static function hasUntrusted(Connection $connection, string $table, string $column): bool
     {
         $target = $connection->getQueryGrammar()->wrapTable($table);
-        $expression = self::expression($connection, $column);
+        $expression = self::lookupExpression($connection, $table, $column);
 
         return $connection->scalar("SELECT 1 FROM {$target} WHERE {$expression} = ? LIMIT 1", [''], false) !== null;
     }
@@ -146,7 +189,7 @@ final class ManagedIndex
      * @param  list<string>  $uuids
      * @return list<stdClass>
      */
-    public static function lookup(Connection $connection, string $table, string $column, array $uuids): array
+    public static function lookup(Connection $connection, string $table, string $column, array $uuids, bool $indexed = true): array
     {
         if ($uuids === []) {
             return [];
@@ -155,7 +198,7 @@ final class ManagedIndex
         $grammar = $connection->getQueryGrammar();
         $target = $connection->getQueryGrammar()->wrapTable($table);
         $field = $grammar->wrap($column);
-        $expression = self::expression($connection, $column);
+        $expression = self::lookupExpression($connection, $table, $column, $indexed);
         $bindings = implode(', ', array_fill(0, count($uuids), '?'));
         // An extra match proves ambiguity without hydrating an unbounded set of duplicate owners.
         $limit = count($uuids) + 1;
@@ -165,8 +208,19 @@ final class ManagedIndex
         return array_values($connection->select($sql, $uuids, false));
     }
 
+    private static function lookupExpression(Connection $connection, string $table, string $column, bool $indexed = true): string
+    {
+        return $indexed && $connection->getDriverName() === 'mysql'
+            ? $connection->getQueryGrammar()->wrap(self::indexName($connection, $table, $column))
+            : self::expression($connection, $column);
+    }
+
     public static function ready(Connection $connection, string $table, string $column): bool
     {
+        if ($connection->getDriverName() === 'mysql') {
+            return self::mysqlLayout($connection, $table, $column)->indexed;
+        }
+
         [$schema, $logical] = $connection->getSchemaBuilder()->parseSchemaAndTable($table);
         $physical = $connection->getTablePrefix().$logical;
         $name = self::indexName($connection, $table, $column);
@@ -181,18 +235,47 @@ final class ManagedIndex
             return isset($row->sql) && is_string($row->sql) && str_ends_with($row->sql, '(('.$expression.'))');
         }
 
-        if ($connection->getDriverName() === 'pgsql') {
-            $row = $connection->selectOne('SELECT pg_get_expr(i.indexprs, i.indrelid) AS expr FROM pg_catalog.pg_index AS i JOIN pg_catalog.pg_class AS c ON c.oid = i.indexrelid WHERE i.indrelid = to_regclass(?) AND c.relname = ? AND i.indpred IS NULL AND i.indisvalid AND i.indisready AND i.indnkeyatts = 1', [$target, $name], false);
-        } else {
-            $row = $connection->selectOne("SELECT expression AS expr FROM information_schema.statistics WHERE table_schema = COALESCE(?, DATABASE()) AND table_name = ? AND index_name = ? AND seq_in_index = 1 AND is_visible = 'YES'", [$schema, $physical, $name], false);
-        }
+        $row = $connection->selectOne('SELECT pg_get_expr(i.indexprs, i.indrelid) AS expr FROM pg_catalog.pg_index AS i JOIN pg_catalog.pg_class AS c ON c.oid = i.indexrelid WHERE i.indrelid = to_regclass(?) AND c.relname = ? AND i.indpred IS NULL AND i.indisvalid AND i.indisready AND i.indnkeyatts = 1', [$target, $name], false);
 
-        if (! isset($row->expr) || ! is_string($row->expr)) {
-            return false;
-        }
+        return self::matchesExpression($row->expr ?? null, $expression);
+    }
 
+    /** @return object{column: bool, indexed: bool, preview: bool} */
+    private static function mysqlLayout(Connection $connection, string $table, string $column): object
+    {
+        [$schema, $logical] = $connection->getSchemaBuilder()->parseSchemaAndTable($table);
+        $name = self::indexName($connection, $table, $column);
+        $expression = self::expression($connection, $column);
+        $layout = $connection->selectOne(<<<'SQL'
+            SELECT c.generation_expression AS generated_expression, s.column_name AS indexed_column, s.expression AS functional_expression
+            FROM information_schema.tables AS t
+            LEFT JOIN information_schema.columns AS c
+                ON c.table_schema = t.table_schema AND c.table_name = t.table_name AND c.column_name = ?
+                AND c.column_type = 'varchar(36)' AND c.character_set_name = 'ascii'
+                AND c.extra LIKE '%VIRTUAL GENERATED%' AND c.extra LIKE '%INVISIBLE%'
+            LEFT JOIN information_schema.statistics AS s
+                ON s.table_schema = t.table_schema AND s.table_name = t.table_name AND s.index_name = ?
+                AND s.seq_in_index = 1 AND s.is_visible = 'YES' AND s.sub_part IS NULL AND s.index_type = 'BTREE'
+                AND NOT EXISTS (
+                    SELECT 1 FROM information_schema.statistics AS part
+                    WHERE part.table_schema = s.table_schema AND part.table_name = s.table_name
+                    AND part.index_name = s.index_name AND part.seq_in_index = 2
+                )
+            WHERE t.table_schema = COALESCE(?, DATABASE()) AND t.table_name = ?
+            SQL, [$name, $name, $schema, $connection->getTablePrefix().$logical], false);
+        $generated = self::matchesExpression($layout->generated_expression ?? null, $expression);
+
+        return (object) [
+            'column' => $generated,
+            'indexed' => $generated && ($layout->indexed_column ?? null) === $name,
+            'preview' => self::matchesExpression($layout->functional_expression ?? null, $expression),
+        ];
+    }
+
+    private static function matchesExpression(mixed $actual, string $expected): bool
+    {
         // Native catalogs deparse grouping, implicit string casts and charset introducers.
-        return self::normalized($row->expr) === self::normalized($expression);
+        return is_string($actual) && self::normalized($actual) === self::normalized($expected);
     }
 
     private static function normalized(string $expression): string

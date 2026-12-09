@@ -24,7 +24,8 @@ it('creates the managed UUID index with a new Filoquent column', function (): vo
 
     Schema::table('automatically_indexed_documents', fn (Blueprint $table) => $table->indexFiloquentColumn('attachment'));
 
-    expect(DB::table('automatically_indexed_documents')->count())->toBe(1);
+    $row = (array) DB::table('automatically_indexed_documents')->first();
+    expect(array_keys($row))->toBe(['id', 'attachment'])->and($row['attachment'])->toBeNull();
 });
 
 it('adds and drops a Filoquent column and its index without removing another file column', function (): void {
@@ -84,7 +85,7 @@ it('indexes upload generations and blocks ambiguous legacy documents', function 
     expect(ManagedIndex::ready($db, 'indexed_documents', 'attachment'))->toBeTrue();
 });
 
-it('rejects an ordinary index with the expected expression index name', function (): void {
+it('rejects an ordinary index with the expected UUID index name', function (): void {
     Schema::create('ordinary_documents', function (Blueprint $table): void {
         $table->id();
         $table->json('avatar')->nullable();
@@ -92,6 +93,29 @@ it('rejects an ordinary index with the expected expression index name', function
     });
     expect(ManagedIndex::ready(DB::connection(), 'ordinary_documents', 'avatar'))->toBeFalse();
 });
+
+it('rebuilds the MySQL preview index without changing the owning manifest', function (): void {
+    $connection = DB::connection();
+    $expression = ManagedIndex::expression($connection, 'attachment');
+    $name = ManagedIndex::name('preview_mysql_documents', 'attachment');
+    Schema::create('preview_mysql_documents', function (Blueprint $table) use ($expression, $name): void {
+        $table->id();
+        $table->json('attachment');
+        $table->rawIndex('('.$expression.')', $name);
+    });
+    $uuid = (string) Str::uuid();
+    $manifest = json_encode(['format' => 2, 'upload' => $uuid, 'assets' => ['original' => ['relative' => 'file.txt']]], JSON_THROW_ON_ERROR);
+    DB::table('preview_mysql_documents')->insert(['attachment' => $manifest]);
+    expect(ManagedIndex::ready($connection, 'preview_mysql_documents', 'attachment'))->toBeFalse();
+    expect(ManagedIndex::lookup($connection, 'preview_mysql_documents', 'attachment', [$uuid], indexed: false))->toHaveCount(1);
+    $before = DB::table('preview_mysql_documents')->value('attachment');
+
+    Schema::table('preview_mysql_documents', fn (Blueprint $table) => $table->indexFiloquentColumn('attachment'));
+
+    expect(ManagedIndex::ready($connection, 'preview_mysql_documents', 'attachment'))->toBeTrue()
+        ->and(ManagedIndex::lookup($connection, 'preview_mysql_documents', 'attachment', [$uuid]))->toHaveCount(1)
+        ->and(DB::table('preview_mysql_documents')->value('attachment'))->toBe($before);
+})->skip(fn (): bool => DB::connection()->getDriverName() !== 'mysql', 'Requires the MySQL preview index.');
 
 it('previews generates and verifies a reversible rename without moving stored bytes', function (): void {
     $previous = database_path();
@@ -140,7 +164,7 @@ it('previews a class-only rename for a removed model and rejects a wrong writer'
         ->and(Artisan::call('filoquent:make-owner-rename', $arguments + ['--connection' => 'wrong-writer']))->toBe(1);
 });
 
-it('uses the managed expression index for a batched lookup on the writer', function (): void {
+it('uses the managed UUID index for a batched lookup on the writer', function (): void {
     Schema::create('generations', function (Blueprint $table): void {
         $table->id();
         $table->json('file');

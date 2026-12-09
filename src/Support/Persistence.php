@@ -114,8 +114,10 @@ final class Persistence
 
         $connection = $model->getConnection();
 
-        if (in_array($connection->getDriverName(), ['sqlite', 'pgsql', 'mysql'], true)) {
-            $matches = ManagedIndex::lookup($connection, $model->getTable(), $key, [$manifest->upload]);
+        if (ManagedIndex::supports($connection)) {
+            $table = $model->getTable();
+            $indexed = $connection->getDriverName() !== 'mysql' || ManagedIndex::ready($connection, $table, $key);
+            $matches = ManagedIndex::lookup($connection, $table, $key, [$manifest->upload], $indexed);
             throw_if(count($matches) > 1, FiloquentException::class, 'An upload referenced by multiple owners cannot regenerate variants.');
         }
         $additions = resolve(FileWriter::class)->storeMissing(

@@ -28,6 +28,8 @@ Use Maintainer’s strict `quality:check` command for PHPStan and Pint in SQLite
 
 ## Unreleased
 
+- Use an indexed invisible virtual column for MySQL UUID lookups. Run `indexFiloquentColumn()` in a new migration to replace an earlier preview's MySQL expression index.
+- Run MySQL and PostgreSQL from one GitHub Actions matrix with the same compatibility checks.
 - Update the responsive management dashboard with readable filenames, expandable storage paths, disk and variant labels, and independent cursor pagination. Add indexed search for exact filenames and paths, with a disk filter that applies to both reports. Run the dashboard index migration on each maintenance connection.
 - Create the maintenance UUID index with new `filoquent()` columns on MySQL, PostgreSQL, and SQLite. `indexFiloquentColumn()` adds the index to existing columns and accepts an already indexed column. Use `dropFiloquentColumn()` to roll back both the index and column.
 - Rewrite the central documentation around the current file cast, executable upload middleware examples, persisted variant regeneration, and maintenance commands. Use Composer metadata for installation and version display.

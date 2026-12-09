@@ -14,6 +14,8 @@ Filoquent requires PHP ^8.5 and Laravel 13. Check `composer show artisan-toolbox
 
 Use `$table->filoquent('attachment')->nullable()` in the application's migration. On SQLite, PostgreSQL, and MySQL, a new field also gets its upload UUID index. For a JSON column already in use, run `$table->indexFiloquentColumn('attachment')` in a new migration. To roll back a file column added to an existing table, use `$table->dropFiloquentColumn('attachment')`.
 
+If the application installed the earlier preview's MySQL expression index, run `indexFiloquentColumn()` in a new migration before running maintenance. The helper replaces the index and preserves the JSON.
+
 Add `HasFiloquent` to the model and map the field to `AsFile::class` in `casts()`. The class-level `#[File('attachment')]` is another declaration option. An explicit cast takes precedence.
 
 With the `Document` model from the [quickstart](https://atb.dev.br/docs/filoquent/installation#first-file), try a local source in Tinker:
