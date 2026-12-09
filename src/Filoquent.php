@@ -11,7 +11,7 @@ use ArtisanToolbox\Maintainer\Versionable\Readme\Head;
 
 class Filoquent implements Versionable, WithReadmeHead
 {
-    public const string VERSION = '1.0.0-beta.9';
+    public const string VERSION = '1.0.0-beta.10';
 
     /** @return array{from_model: string, from_column: string, to_model: string, to_column: string, disk?: string, base_path?: string} */
     public static function ownerAlias(string $fromModel, string $fromColumn, string $toModel, string $toColumn, ?string $disk = null, ?string $basePath = null): array

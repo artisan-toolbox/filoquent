@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.0.0-beta.10] - 2026-12-09
+
+### Features
+
+- **Add per-field file storage options** (`cbaf0ea`)
+  Configure `disk`, `visibility`, `cacheControl`, and `contentDisposition` per field with `AsFile::using()` or `#[File]`. An explicit cast takes precedence over the attribute. New uploads use the field’s disk, then fall back to `filoquent.filesystem` and `filesystems.default`. Visibility can be set with `FileVisibility::Public` or `FileVisibility::Private`. On native S3 disks, explicit visibility overrides a configured `options.ACL`, and writes retain `filoquent-owner` metadata. `Cache-Control` and `Content-Disposition` are supported only on native S3 disks, where object metadata supplies default response headers that can be overridden per link with `ResponseCacheControl` and `ResponseContentDisposition`.
+
+Format-2 manifests record explicit settings in an optional `write_options` key. Variant regeneration reuses the disk and write options recorded in the original manifest, even if the field configuration has changed. Stale-write and post-save checks compare both assets and write options. Existing manifests and cast declarations remain compatible; direct callers of `ManagedStorage::put()` must now pass a `FileWriteOptions` argument.
+
+Maintenance scope discovery uses each field’s current disk. The owner-rename command resolves the source disk from `--disk`, the original field, `filoquent.filesystem`, then `filesystems.default`, and reports the destination field’s current disk and `filoquent.base_path`. When moving a field to another disk, keep the old disk configured and register a historical alias so maintenance can still find existing files.
+
+The changelog and development guide document the new options and S3 response-header behavior. Feature tests cover disk selection, write options, invalid header rejection, rejection of S3-only headers on local disks without saving files or the owner, and declared-disk handling in `filoquent:status --routes`.
+
 ## Unreleased
 
 ### Features
