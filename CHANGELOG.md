@@ -1,5 +1,28 @@
 # Changelog
 
+## [1.0.0-beta.9] - 2026-12-09
+
+### Features
+
+- **Replace the upload ledger with passive file maintenance** (`8e7cc43`)
+  New immutable uploads use UUIDv4 directories and publish file bytes before saving the owner JSON. Uploads no longer require maintenance tables. The file cast reads format-2 manifests while retaining support for older manifests. Deleting an owner no longer immediately retires its files; orphan cleanup is handled separately. Managed file attributes are discovered automatically, and version-controlled owner aliases and migration commands support preparing, verifying, and renaming owners.
+
+`filoquent:gc` now previews orphan candidates by default. `--apply` records verified candidates in quarantine rather than deleting them, and `--pages` replaces `--limit` to bound storage listings. Scans can target a writer connection or model/column hash. Queued scans require `--apply` and a non-`sync` queue; inline and queued scans both use a deadline. Deletion requires verified absence on 30 consecutive UTC dates, 30 full elapsed days, a final lookup on the writer, and a file identity check. Missed checks reset the streak, and soft-deleted owners still count as live references.
+
+`filoquent:health` now checks stored file references and is read-only by default. The `/filoquent` dashboard separates quarantined files from missing referenced files. It supports connection selection, exact filename or full-path and disk filters, pagination, and acknowledgment of missing-file findings. Access outside `local` requires the `viewFiloquent` gate.
+
+Breaking upgrade: the upload ledger, Redis recovery journal, and `filoquent:resolve-pending` are removed. The new maintenance migrations create quarantine and missing-file findings tables, with dashboard search indexes on supported databases. Before enabling cleanup, back up beta data and prepare existing owner columns and storage paths without rewriting historical JSON or moving files. Run migrations on every participating writer, use a stable signing key and an exclusive storage root, and configure `filoquent:verify-quarantine` for ongoing checks. The maintenance and development guides document the new workflow.
+
+### Fixes
+
+- **Use indexed invisible virtual columns for MySQL UUID lookups** (`ef0f40e`)
+  Replace MySQL’s expression index for upload UUID lookups with an index on an invisible virtual column. New fields created with `$table->filoquent()` get UUID indexing automatically on MySQL, PostgreSQL, and SQLite. Breaking for earlier MySQL preview installations: before enabling maintenance, add a new migration that calls `indexFiloquentColumn()` for each affected field. This replaces the old index without rewriting stored JSON.
+
+### Tests
+
+- **Isolate the dashboard rollback test to the current schema** (`cfa94f3`)
+  Scope the dashboard migration rollback test to the current maintenance schema so it verifies the rollback without depending on the retired upload-ledger schema. This is a test-only change; no application behavior or upgrade steps change.
+
 ## [1.0.0-beta.8] - 2026-11-20
 
 ### Continuous Integration
