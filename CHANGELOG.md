@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Features
+
+- Select `disk`, `visibility`, `cacheControl`, and `contentDisposition` per file field through `AsFile::using()` or `#[File]`. S3 supports both response headers. File regeneration uses the recorded disk and the original explicit write settings. Maintenance discovers the field's current disk. Existing manifests remain readable.
+
 ## [1.0.0-beta.9] - 2026-12-09
 
 ### Features

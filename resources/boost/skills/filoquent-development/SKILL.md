@@ -1,6 +1,6 @@
 ---
 name: filoquent-development
-description: Use Filoquent for Laravel file attributes, upload middleware, variants, asset health, quarantine, and owner renames. Apply when configuring AsFile or File, assigning a source, preparing UUID lookups, or operating the management panel. Skip unrelated Laravel filesystem work.
+description: Use Filoquent for Laravel file attributes, upload middleware, variants, asset health, quarantine, and owner renames. Apply when configuring AsFile or File, assigning a source, generating a file attribute URL, preparing UUID lookups, or operating the management panel. Skip unrelated Laravel filesystem work.
 license: MIT
 metadata:
   author: Allan Mariucci Carvalho
@@ -36,6 +36,14 @@ dump($document->fresh()->attachment->default()->exists()); // true
 Uploaded files, absolute local paths, and streams are valid inputs. Validate uploads in the application and close streams you open. If an IDE flags assignment to a field annotated `@property-read`, use `$document->setAttribute('attachment', $source)` before `save()`.
 
 A successful save writes bytes before owner JSON. New uploads use `assets/<model-column-hash>/<UUIDv4>/` by default. Use `default()`, `get('original')`, or `all()` to read stored assets. Each `Asset` exposes its saved disk and path, and supports `exists()`, `url()`, and `readStream()`. To replace a file, assign a new source and save. Assign `null` and save to clear the reference. Soft-deleted owners keep their references.
+
+## Set storage options for a field
+
+In a development build that provides `FileVisibility`, use `AsFile::using(disk: 'local', visibility: FileVisibility::Private)` for the quickstart attachment. Import `ArtisanToolbox\Filoquent\Enums\FileVisibility`. The equivalent attribute is `#[File('attachment', disk: 'local', visibility: FileVisibility::Private)]`. Save another file and check that its default asset reports `local`. Keep private local files outside web-served roots.
+
+Filoquent applies all field options when it writes the file. On a native Laravel S3 disk, `cacheControl` and `contentDisposition` become object metadata. S3 uses them as default HTTP response headers. Bucket policies and ACL settings govern access. Regeneration uses the disk and explicit write settings recorded with the upload. If you change a field's disk, keep the old disk and register a historical alias for maintenance. See [file field storage options](https://atb.dev.br/docs/filoquent/configuration#field-storage).
+
+To create a signed URL, authorize access to the saved file and select its default or named asset. If the disk supports signing, call `$asset->temporaryUrl(now()->addMinutes(5))`. On S3, pass `ResponseCacheControl` and `ResponseContentDisposition` in the second argument to change the headers for that URL. The link expires after five minutes and the saved object metadata still applies to other requests. See [temporary download URLs](https://atb.dev.br/docs/filoquent/files#temporary-urls).
 
 ## Generate variants with middleware
 

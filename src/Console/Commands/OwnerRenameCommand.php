@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace ArtisanToolbox\Filoquent\Console\Commands;
 
+use ArtisanToolbox\Filoquent\Casts\AsFile;
 use ArtisanToolbox\Filoquent\Concerns\HasFiloquent;
 use ArtisanToolbox\Filoquent\Exceptions\FiloquentException;
 use ArtisanToolbox\Filoquent\Support\Persistence;
@@ -41,18 +42,22 @@ abstract class OwnerRenameCommand extends Command
             $connection = $model->getConnection();
             throw_if($this->option('connection') !== null && $connection->getName() !== $this->option('connection'), FiloquentException::class, 'The selected writer differs from the destination model connection.');
 
+            $sourceDisk = null;
+
             if (is_subclass_of($from, Model::class)) {
                 $source = new $from;
                 throw_unless($source->getConnection()->getName() === $connection->getName()
                     && $source->getTable() === $model->getTable(), FiloquentException::class, 'This rename requires the original writer and table.');
+                $sourceDisk = AsFile::diskFor($source, $old);
             }
-            $disk = $this->option('disk') ?? config('filoquent.filesystem') ?? config('filesystems.default');
+            $defaultDisk = config('filoquent.filesystem') ?? config('filesystems.default');
+            $disk = $this->option('disk') ?? $sourceDisk ?? $defaultDisk;
             $base = $this->option('base-path') ?? config('filoquent.base_path');
             throw_unless(is_string($disk) && $disk !== '' && is_string($base) && $base !== '', FiloquentException::class, 'The rename requires a disk and a base path.');
             $alias = ['from_model' => $from, 'from_column' => $old, 'to_model' => $to, 'to_column' => $new, 'disk' => $disk, 'base_path' => $base];
             $this->line('Original prefix: '.$disk.' / '.$base.'/'.Persistence::routeHash($from, $old));
             $this->line('Destination writer: '.$connection->getName().' / '.$model->getTable().'.'.$new);
-            $this->line('Current prefix: '.$disk.' / '.$base.'/'.Persistence::routeHash($to, $new));
+            $this->line('Current prefix: '.(AsFile::diskFor($model, $new) ?? $defaultDisk).' / '.config('filoquent.base_path').'/'.Persistence::routeHash($to, $new));
 
             return $this->runRename($model, $alias);
         } catch (Throwable $failure) {

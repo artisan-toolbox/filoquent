@@ -41,7 +41,10 @@ final class FileAttributes
 
                 throw_if(isset($declared[$file->attribute]), FiloquentException::class, "The file attribute {$file->attribute} is declared more than once on {$class->getName()}.");
 
-                $declared[$file->attribute] = AsFile::using($file->naming, $file->name, $file->middleware);
+                $declared[$file->attribute] = AsFile::using(
+                    $file->naming, $file->name, $file->middleware, $file->disk,
+                    $file->visibility, $file->cacheControl, $file->contentDisposition,
+                );
             }
             $casts = array_replace($casts, $declared);
         }

@@ -7,8 +7,10 @@ namespace ArtisanToolbox\Filoquent\Casts;
 use ArtisanToolbox\Filoquent\Assets;
 use ArtisanToolbox\Filoquent\Concerns\HasFiloquent;
 use ArtisanToolbox\Filoquent\Enums\FileNaming;
+use ArtisanToolbox\Filoquent\Enums\FileVisibility;
 use ArtisanToolbox\Filoquent\Exceptions\FiloquentException;
 use ArtisanToolbox\Filoquent\Support\AssetContext;
+use ArtisanToolbox\Filoquent\Support\FileWriteOptions;
 use ArtisanToolbox\Filoquent\Support\ManagedManifest;
 use ArtisanToolbox\Filoquent\Support\PendingUpload;
 use ArtisanToolbox\Filoquent\Upload;
@@ -24,18 +26,45 @@ final class AsFile implements CastsAttributes, SerializesCastableAttributes
 
     private readonly FileNaming $naming;
 
+    private readonly FileWriteOptions $writeOptions;
+
     public function __construct(
         string $naming = 'uuid',
         private readonly string $name = '',
         private readonly string $middleware = '',
+        private readonly string $disk = '',
+        string $visibility = '',
+        string $cacheControl = '',
+        string $contentDisposition = '',
     ) {
         $this->naming = FileNaming::tryFrom(rawurldecode($naming))
             ?? throw new FiloquentException('The serialized file naming policy is not supported.');
+        $this->writeOptions = FileWriteOptions::fromArray(array_map(rawurldecode(...), array_filter([
+            'visibility' => $visibility,
+            'CacheControl' => $cacheControl,
+            'ContentDisposition' => $contentDisposition,
+        ], static fn (string $option): bool => $option !== '')));
     }
 
-    public static function using(FileNaming $naming = FileNaming::Uuid, ?string $name = null, ?string $middleware = null): string
-    {
-        return self::class.':'.implode(',', array_map(rawurlencode(...), [$naming->value, $name ?? '', $middleware ?? '']));
+    public static function using(
+        FileNaming $naming = FileNaming::Uuid,
+        ?string $name = null,
+        ?string $middleware = null,
+        ?string $disk = null,
+        ?FileVisibility $visibility = null,
+        ?string $cacheControl = null,
+        ?string $contentDisposition = null,
+    ): string {
+        throw_if($disk !== null && ($disk === '' || preg_match('/[\x00-\x20\x7f]/', $disk)),
+            FiloquentException::class, 'A file disk must be a nonempty disk name.');
+        $options = new FileWriteOptions($visibility, $cacheControl, $contentDisposition);
+        $arguments = [$naming->value, $name ?? '', $middleware ?? ''];
+
+        if ($disk !== null || $options->toArray() !== []) {
+            array_push($arguments, $disk ?? '', $visibility->value ?? '', $cacheControl ?? '', $contentDisposition ?? '');
+        }
+
+        return self::class.':'.implode(',', array_map(rawurlencode(...), $arguments));
     }
 
     /** @param array<string, mixed> $attributes */
@@ -47,15 +76,26 @@ final class AsFile implements CastsAttributes, SerializesCastableAttributes
     /** @internal */
     public static function middlewareFor(Model $model, string $key): ?string
     {
+        return self::argumentFor($model, $key, 2);
+    }
+
+    /** @internal */
+    public static function diskFor(Model $model, string $key): ?string
+    {
+        return self::argumentFor($model, $key, 3);
+    }
+
+    private static function argumentFor(Model $model, string $key, int $index): ?string
+    {
         $cast = explode(':', $model->getCasts()[$key] ?? '', 2);
 
         if ($cast[0] !== self::class) {
             return null;
         }
 
-        $middleware = explode(',', $cast[1] ?? '')[2] ?? '';
+        $argument = explode(',', $cast[1] ?? '')[$index] ?? '';
 
-        return $middleware === '' ? null : rawurldecode($middleware);
+        return $argument === '' ? null : rawurldecode($argument);
     }
 
     /** @param array<string, mixed> $attributes */
@@ -70,6 +110,8 @@ final class AsFile implements CastsAttributes, SerializesCastableAttributes
             $this->naming,
             $this->name === '' ? null : rawurldecode($this->name),
             $this->middleware === '' ? null : rawurldecode($this->middleware),
+            disk: $this->disk === '' ? null : rawurldecode($this->disk),
+            writeOptions: $this->writeOptions,
         );
     }
 

@@ -12,8 +12,12 @@ use Illuminate\Support\Str;
 /** @internal */
 final readonly class ManagedManifest
 {
-    public function __construct(public string $root, public string $upload, public string $disk)
-    {
+    public function __construct(
+        public string $root,
+        public string $upload,
+        public string $disk,
+        public FileWriteOptions $writeOptions = new FileWriteOptions,
+    ) {
         Asset::validatePath($root);
         throw_unless(preg_match('~(?:^|/)[0-9a-f]{40}$~D', $root) === 1 && $disk !== ''
             && (Str::isUuid($upload, 4) || Str::isUuid($upload, 7))
@@ -36,7 +40,14 @@ final readonly class ManagedManifest
             $entries[$key] = ['relative' => $relative, 'default' => $asset->default];
         }
 
-        return json_encode(['format' => 2, 'upload' => $this->upload, 'root' => $this->root, 'disk' => $this->disk, 'assets' => $entries], JSON_THROW_ON_ERROR);
+        $manifest = ['format' => 2, 'upload' => $this->upload, 'root' => $this->root, 'disk' => $this->disk, 'assets' => $entries];
+        $options = $this->writeOptions->toArray();
+
+        if ($options !== []) {
+            $manifest['write_options'] = $options;
+        }
+
+        return json_encode($manifest, JSON_THROW_ON_ERROR);
     }
 
     /** @param array<array-key, mixed> $value */
@@ -60,7 +71,7 @@ final readonly class ManagedManifest
         return new Assets($assets);
     }
 
-    public static function fromAssets(Assets $assets): self
+    public static function fromAssets(Assets $assets, FileWriteOptions $writeOptions = new FileWriteOptions): self
     {
         $asset = $assets->default();
         throw_if($asset === null, FiloquentException::class, 'A managed upload requires a default asset.');
@@ -68,7 +79,16 @@ final readonly class ManagedManifest
         throw_unless(preg_match('~^(.*(?:^|/)[0-9a-f]{40})/([0-9a-f-]{36})/[^/]+$~D', $asset->path, $matches) === 1,
             FiloquentException::class, 'The existing upload directory cannot be verified.');
 
-        return new self($matches[1], $matches[2], $asset->filesystem);
+        return new self($matches[1], $matches[2], $asset->filesystem, $writeOptions);
+    }
+
+    public static function writeOptionsFrom(mixed $raw): FileWriteOptions
+    {
+        $manifest = is_string($raw) ? json_decode($raw, true, flags: JSON_THROW_ON_ERROR) : null;
+
+        return ($manifest['format'] ?? null) === 2 && array_key_exists('write_options', $manifest)
+            ? FileWriteOptions::fromArray($manifest['write_options'])
+            : new FileWriteOptions;
     }
 
     public static function idFromKey(string $prefix, string $key): ?string

@@ -6,6 +6,7 @@ namespace ArtisanToolbox\Filoquent\Support;
 
 use ArtisanToolbox\Filoquent\Asset;
 use ArtisanToolbox\Filoquent\Assets;
+use ArtisanToolbox\Filoquent\Enums\FileVisibility;
 use ArtisanToolbox\Filoquent\Exceptions\FiloquentException;
 use Illuminate\Filesystem\AwsS3V3Adapter;
 use Illuminate\Filesystem\FilesystemAdapter;
@@ -20,13 +21,24 @@ final class ManagedStorage
     private const string MARKER = '.filoquent-owned';
 
     /** @param resource $stream */
-    public function put(Asset $asset, mixed $stream): bool
+    public function put(Asset $asset, mixed $stream, FileWriteOptions $writeOptions): bool
     {
         $disk = Storage::disk($asset->filesystem);
+        $options = $writeOptions->toArray();
+        throw_if(! $disk instanceof AwsS3V3Adapter && (isset($options['CacheControl']) || isset($options['ContentDisposition'])),
+            FiloquentException::class, 'A native S3 disk is required to set Cache-Control or Content-Disposition.');
+
+        if ($disk instanceof AwsS3V3Adapter && $writeOptions->visibility !== null && isset($disk->getConfig()['options']['ACL'])) {
+            $options['ACL'] = $writeOptions->visibility === FileVisibility::Public ? 'public-read' : 'private';
+        }
+
         $tag = $this->signature($disk, $asset->path);
 
-        return $disk->put($asset->path, $stream, $disk instanceof AwsS3V3Adapter && $tag !== null
-            ? ['Metadata' => ['filoquent-owner' => $tag]] : []) === true;
+        if ($disk instanceof AwsS3V3Adapter && $tag !== null) {
+            $options['Metadata'] = ['filoquent-owner' => $tag];
+        }
+
+        return $disk->put($asset->path, $stream, $options) === true;
     }
 
     public function attest(Assets $assets): void

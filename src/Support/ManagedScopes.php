@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace ArtisanToolbox\Filoquent\Support;
 
 use ArtisanToolbox\Filoquent\Asset;
+use ArtisanToolbox\Filoquent\Casts\AsFile;
 use ArtisanToolbox\Filoquent\Concerns\HasFiloquent;
 use ArtisanToolbox\Filoquent\Exceptions\FiloquentException;
 use Illuminate\Database\Eloquent\Model;
@@ -48,7 +49,7 @@ final class ManagedScopes
                 }
 
                 foreach (Persistence::columns($model) as $column) {
-                    $collect(...$this->route($model, $column, $name, $column));
+                    $collect(...$this->route($model, $column, $name, $column, AsFile::diskFor($model, $column)));
                 }
             } catch (Throwable) {
                 Log::warning('Filoquent could not resolve a model for maintenance.', ['model' => substr($name, 0, 500)]);

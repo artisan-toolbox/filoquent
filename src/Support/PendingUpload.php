@@ -20,5 +20,7 @@ final readonly class PendingUpload
         public ?Assets $existing = null,
         public array $keys = [],
         public ?string $source = null,
+        public ?string $disk = null,
+        public FileWriteOptions $writeOptions = new FileWriteOptions,
     ) {}
 }

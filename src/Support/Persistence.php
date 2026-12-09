@@ -15,7 +15,7 @@ use Illuminate\Support\Str;
 /** @internal */
 final class Persistence
 {
-    /** @var array<string, Assets|null> */
+    /** @var array<string, string|null> */
     private array $published = [];
 
     public static function subpath(Model $model, string $attribute): string
@@ -60,7 +60,7 @@ final class Persistence
             $original = $model->getRawOriginal();
             foreach ($pending as $key => $assignment) {
                 throw_if($current === null || ! array_key_exists($key, $original)
-                    || ! AsFile::matches(AsFile::decode($original[$key]), AsFile::decode($current->{$key})), FiloquentException::class, "Reload {$key} before changing a missing or stale file attribute.");
+                    || ! self::manifestsMatch($original[$key], $current->{$key}), FiloquentException::class, "Reload {$key} before changing a missing or stale file attribute.");
             }
 
             if ($current !== null) {
@@ -71,12 +71,11 @@ final class Persistence
         $prepared = [];
         foreach ($pending as $key => $assignment) {
             if ($assignment->existing !== null) {
-                $prepared[$key] = $this->extend($model, $key, $assignment);
+                $prepared[$key] = $this->extend($model, $key, $assignment, $current?->{$key});
 
                 continue;
             }
 
-            $this->published[$key] = null;
             $prepared[$key] = null;
 
             if ($assignment->upload === null) {
@@ -84,25 +83,26 @@ final class Persistence
             }
 
             $id = (string) Str::uuid();
-            $filesystem = config('filoquent.filesystem') ?? config('filesystems.default');
-            $manifest = new ManagedManifest(self::subpath($model, $key), $id, $filesystem);
+            $filesystem = $assignment->disk ?? config('filoquent.filesystem') ?? config('filesystems.default');
+            $manifest = new ManagedManifest(self::subpath($model, $key), $id, $filesystem, $assignment->writeOptions);
             PublicationGuard::take($model->getConnection(), $id, $model->getTable(), $model->getKeyName());
 
             $assets = resolve(FileWriter::class)->store(
                 $assignment->upload, $filesystem, $manifest->directory(),
-                $assignment->naming, $assignment->name, $assignment->middleware,
+                $assignment->naming, $assignment->name, $assignment->middleware, $manifest->writeOptions,
             );
-            $this->published[$key] = $assets;
             $prepared[$key] = $manifest->encode($assets);
         }
+
+        $this->published = array_replace($this->published, $prepared);
 
         return $prepared;
     }
 
-    private function extend(Model $model, string $key, PendingUpload $assignment): string
+    private function extend(Model $model, string $key, PendingUpload $assignment, mixed $raw): string
     {
         $existing = $assignment->existing ?? throw new FiloquentException('Regeneration requires an existing manifest.');
-        $manifest = ManagedManifest::fromAssets($existing);
+        $manifest = ManagedManifest::fromAssets($existing, ManagedManifest::writeOptionsFrom($raw));
         PublicationGuard::take($model->getConnection(), $manifest->upload, $model->getTable(), $model->getKeyName());
         $currentHash = self::routeHash($model::class, $key);
 
@@ -122,17 +122,15 @@ final class Persistence
         }
         $additions = resolve(FileWriter::class)->storeMissing(
             $existing, $assignment->keys, $manifest->directory().'/variants/'.Str::uuid(),
-            $assignment->middleware ?? throw new FiloquentException('Regeneration requires middleware.'), $assignment->source,
+            $assignment->middleware ?? throw new FiloquentException('Regeneration requires middleware.'), $assignment->source, $manifest->writeOptions,
         );
 
         $merged = $existing->all();
         foreach ($additions?->all() ?? [] as $variant => $asset) {
             $merged[$variant] = new Asset($asset->filesystem, $asset->path, false);
         }
-        $assets = new Assets($merged);
-        $this->published[$key] = $assets;
 
-        return $manifest->encode($assets);
+        return $manifest->encode(new Assets($merged));
     }
 
     public function finish(Model $model): void
@@ -146,9 +144,15 @@ final class Persistence
         if ($current !== null) {
             self::syncOwnerKey($model, $current->{$model->getKeyName()});
         }
-        foreach ($this->published as $key => $assets) {
-            throw_if($current === null || ! AsFile::matches(AsFile::decode($current->{$key}), $assets), FiloquentException::class, "The model did not persist the expected {$key} manifest.");
+        foreach ($this->published as $key => $manifest) {
+            throw_if($current === null || ! self::manifestsMatch($current->{$key}, $manifest), FiloquentException::class, "The model did not persist the expected {$key} manifest.");
         }
+    }
+
+    private static function manifestsMatch(mixed $left, mixed $right): bool
+    {
+        return AsFile::matches(AsFile::decode($left), AsFile::decode($right))
+            && ManagedManifest::writeOptionsFrom($left)->toArray() === ManagedManifest::writeOptionsFrom($right)->toArray();
     }
 
     private static function syncOwnerKey(Model $model, mixed $key): void

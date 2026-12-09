@@ -18,7 +18,7 @@ use Throwable;
 
 class FileWriter
 {
-    public function store(Upload $upload, string $filesystem, string $directory, FileNaming $naming = FileNaming::Uuid, ?string $name = null, ?string $middleware = null): Assets
+    public function store(Upload $upload, string $filesystem, string $directory, FileNaming $naming = FileNaming::Uuid, ?string $name = null, ?string $middleware = null, FileWriteOptions $writeOptions = new FileWriteOptions): Assets
     {
         $pending = $this->prepare($upload, $middleware);
 
@@ -38,7 +38,7 @@ class FileWriter
             $sources[$file->key] = $file;
         }
 
-        return $this->write(new Assets($assets), $sources);
+        return $this->write(new Assets($assets), $sources, $writeOptions);
     }
 
     /**
@@ -46,7 +46,7 @@ class FileWriter
      *
      * @param  list<string>  $keys
      */
-    public function storeMissing(Assets $existing, array $keys, string $directory, string $middleware, ?string $source = null): ?Assets
+    public function storeMissing(Assets $existing, array $keys, string $directory, string $middleware, ?string $source = null, FileWriteOptions $writeOptions = new FileWriteOptions): ?Assets
     {
         $retained = $existing->all();
         $input = $source === null ? ($retained['original'] ?? $existing->default()) : ($retained[$source] ?? null);
@@ -63,7 +63,7 @@ class FileWriter
             $sources[$file->key] = $file;
         }
 
-        return $assets === [] ? null : $this->write(new Assets($assets), $sources);
+        return $assets === [] ? null : $this->write(new Assets($assets), $sources, $writeOptions);
     }
 
     /** @return non-empty-list<PendingAsset> */
@@ -90,7 +90,7 @@ class FileWriter
     }
 
     /** @param array<string, PendingAsset> $sources */
-    private function write(Assets $assets, array $sources): Assets
+    private function write(Assets $assets, array $sources, FileWriteOptions $writeOptions): Assets
     {
         $paths = [];
 
@@ -122,7 +122,7 @@ class FileWriter
                         $created[] = $asset;
                     }
 
-                    throw_unless($storage->put($asset, $stream), FiloquentException::class, 'Unable to write an asset to its filesystem.');
+                    throw_unless($storage->put($asset, $stream, $writeOptions), FiloquentException::class, 'Unable to write an asset to its filesystem.');
                 } finally {
                     fclose($stream);
                 }
