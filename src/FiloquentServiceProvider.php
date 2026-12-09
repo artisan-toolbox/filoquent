@@ -7,12 +7,13 @@ namespace ArtisanToolbox\Filoquent;
 use ArtisanToolbox\Filoquent\Console\Commands\GarbageCollectCommand;
 use ArtisanToolbox\Filoquent\Console\Commands\HealthCommand;
 use ArtisanToolbox\Filoquent\Console\Commands\MakeMiddlewareCommand;
+use ArtisanToolbox\Filoquent\Console\Commands\MakeOwnerRenameCommand;
+use ArtisanToolbox\Filoquent\Console\Commands\PrepareManagedIndexCommand;
 use ArtisanToolbox\Filoquent\Console\Commands\PruneCommand;
-use ArtisanToolbox\Filoquent\Console\Commands\ResolvePendingCommand;
 use ArtisanToolbox\Filoquent\Console\Commands\StatusCommand;
-use ArtisanToolbox\Filoquent\Support\RedisUploadJournal;
-use Illuminate\Database\Schema\Blueprint;
-use Illuminate\Database\Schema\ColumnDefinition;
+use ArtisanToolbox\Filoquent\Console\Commands\VerifyOwnerRenameCommand;
+use ArtisanToolbox\Filoquent\Console\Commands\VerifyQuarantineCommand;
+use ArtisanToolbox\Filoquent\Support\ManagedIndex;
 use Illuminate\Support\ServiceProvider;
 
 class FiloquentServiceProvider extends ServiceProvider
@@ -20,19 +21,16 @@ class FiloquentServiceProvider extends ServiceProvider
     public function register(): void
     {
         $this->mergeConfigFrom(__DIR__.'/../config/filoquent.php', 'filoquent');
-
         $this->app->singleton(Filoquent::class);
-        $this->app->singleton(RedisUploadJournal::class);
     }
 
     public function boot(): void
     {
-        Blueprint::macro('filoquent', function (string $column): ColumnDefinition {
-            /** @var Blueprint $this */
-            return $this->json($column);
-        });
-
-        $this->loadMigrationsFrom(__DIR__.'/../database/migrations');
+        ManagedIndex::register();
+        $migrations = __DIR__.'/../database/migrations';
+        $this->loadMigrationsFrom($migrations);
+        $this->loadViewsFrom(__DIR__.'/../resources/views', 'filoquent');
+        $this->loadRoutesFrom(__DIR__.'/../routes/web.php');
 
         if (! $this->app->runningInConsole()) {
             return;
@@ -43,9 +41,12 @@ class FiloquentServiceProvider extends ServiceProvider
         ], ['filoquent', 'filoquent-config']);
 
         $this->publishes([
-            __DIR__.'/../database/migrations' => database_path('migrations'),
+            $migrations => database_path('migrations'),
         ], 'filoquent-migrations');
 
-        $this->commands([PruneCommand::class, GarbageCollectCommand::class, HealthCommand::class, ResolvePendingCommand::class, StatusCommand::class, MakeMiddlewareCommand::class]);
+        $this->commands([
+            GarbageCollectCommand::class, HealthCommand::class, MakeMiddlewareCommand::class, MakeOwnerRenameCommand::class,
+            PrepareManagedIndexCommand::class, PruneCommand::class, StatusCommand::class, VerifyOwnerRenameCommand::class, VerifyQuarantineCommand::class,
+        ]);
     }
 }

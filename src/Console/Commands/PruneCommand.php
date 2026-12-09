@@ -4,74 +4,71 @@ declare(strict_types=1);
 
 namespace ArtisanToolbox\Filoquent\Console\Commands;
 
-use ArtisanToolbox\Filoquent\Enums\UploadState;
-use ArtisanToolbox\Filoquent\Support\CommandRun;
-use ArtisanToolbox\Filoquent\Support\UploadLedger;
+use ArtisanToolbox\Filoquent\Maintenance\Collector;
+use ArtisanToolbox\Filoquent\Maintenance\ScopeFilter;
+use ArtisanToolbox\Filoquent\Management\SummaryMail;
+use ArtisanToolbox\Filoquent\Support\ManagedScopes;
 use Illuminate\Console\Attributes\Description;
 use Illuminate\Console\Attributes\Signature;
 use Illuminate\Console\Command;
-use Illuminate\Database\Query\Builder;
-use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Str;
+use Illuminate\Support\Facades\Log;
+use Throwable;
 
-#[Description('Preview or remove files belonging to retired Filoquent uploads')]
+#[Description('Remove exact files after consecutive daily confirmation')]
 #[Signature('filoquent:prune
-                            {--connection= : Database connection containing the upload ledger}
-                            {--limit=100 : Maximum retired uploads to examine}
-                            {--after= : Start after this upload UUID}
-                            {--apply : Delete the exact files recorded for retired uploads}')]
+    {--apply : Authorize and delete qualifying files}
+    {--connection= : Limit removal to one writer connection}
+    {--hash= : Limit removal to a model and column hash}
+    {--limit=1000 : Maximum due candidates per scope}
+    {--notify : Send the applied result to configured maintenance recipients}')]
 final class PruneCommand extends Command
 {
-    public function handle(): int
-    {
-        return CommandRun::execute($this, $this->input, fn (CommandRun $run): int => $this->prune($run));
-    }
-
-    private function prune(CommandRun $run): int
+    public function handle(ManagedScopes $routes, Collector $collector, SummaryMail $mail): int
     {
         $limit = filter_var($this->option('limit'), FILTER_VALIDATE_INT, ['options' => ['min_range' => 1, 'max_range' => 10000]]);
-        $after = $this->option('after');
+        $filter = ScopeFilter::from($this->input);
+        $apply = (bool) $this->option('apply');
+        $notify = (bool) $this->option('notify');
 
-        if ($limit === false || ($after !== null && ! Str::isUuid($after, 7))) {
-            $run->issue('invalid_options');
-            $this->error('Supply a limit from 1 to 10000 and a valid UUIDv7 cursor.');
+        if ($limit === false || ($notify && ! $apply) || $filter === null) {
+            $this->error('Supply a valid limit, writer connection, and model column hash. Notifications require --apply.');
 
             return self::INVALID;
         }
 
-        $connection = DB::connection($this->option('connection'));
-        $run->connection = $connection->getName();
-        $run->counts = ['retired_examined' => 0, 'retired_failed' => 0];
-        $run->cursor = $after;
-
-        if ($connection->transactionLevel() !== 0) {
-            $run->issue('outer_transaction');
-            $this->error('Prune must run outside a database transaction.');
-
-            return self::FAILURE;
-        }
-
-        $ids = $connection->table('filoquent_uploads')->useWritePdo()
-            ->where('state', UploadState::Retired->value)
-            ->when($after, fn (Builder $query): Builder => $query->where('id', '>', $after))
-            ->orderBy('id')->limit($limit)->pluck('id');
-        $failures = 0;
-        foreach ($ids as $id) {
-            $this->line($id);
-
-            if ($this->option('apply') && ! UploadLedger::drain($connection, $id)) {
-                $this->error("Could not finish retiring {$id}. Its ledger entry is available for retry.");
-                $failures++;
-                $run->increment('retired_failed');
-                $run->issue('retired_cleanup_failed', $id);
+        Log::info('Filoquent quarantine removal started.', ['apply' => $apply]);
+        $checked = $deleted = $errors = 0;
+        foreach ($routes->all() as $scope) {
+            if (! $filter->matches($scope)) {
+                continue;
             }
-            $run->increment('retired_examined');
-            $run->cursor = $id;
+
+            try {
+                $result = $collector->prune($scope, $apply, $limit);
+                $checked += $result['checked'];
+                $deleted += $result['deleted'];
+                $errors += $result['errors'];
+            } catch (Throwable) {
+                $errors++;
+                Log::warning('Filoquent could not prune a quarantine route.', ['route' => $scope->revision]);
+            }
         }
 
-        $run->completed = true;
-        $this->info($this->option('apply') ? "Examined {$ids->count()} retired uploads." : "Previewed {$ids->count()} retired uploads. Use --apply to remove their files.");
+        if ($notify) {
+            try {
+                $errors += $mail->send(['deleted' => $deleted, 'checked' => $checked, 'errors' => $errors]) ? 0 : 1;
+            } catch (Throwable) {
+                $errors++;
+                Log::warning('Filoquent could not send the quarantine summary.');
+            }
+        }
 
-        return $failures === 0 ? self::SUCCESS : self::FAILURE;
+        $this->info(sprintf('%d qualifying quarantine entries checked, %d files removed%s.', $checked, $deleted, $apply ? '' : ' in preview'));
+
+        if ($errors > 0) {
+            $this->warn('Some work could not be completed. Check the maintenance log.');
+        }
+
+        return $errors === 0 ? self::SUCCESS : self::FAILURE;
     }
 }

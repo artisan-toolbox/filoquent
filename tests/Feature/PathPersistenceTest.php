@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use ArtisanToolbox\Filoquent\Filoquent;
 use ArtisanToolbox\Filoquent\Tests\Fixtures\LegacyPathDocument;
 use ArtisanToolbox\Filoquent\Tests\Fixtures\PathDocument;
 use Illuminate\Database\Schema\Blueprint;
@@ -12,12 +13,24 @@ use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Storage;
 
 beforeEach(function (): void {
-    config(['database.default' => 'testing', 'filoquent.filesystem' => 'path-uploads', 'filoquent.base_path' => 'assets']);
+    config([
+        'database.default' => 'testing',
+        'filoquent.filesystem' => 'path-uploads',
+        'filoquent.base_path' => 'assets',
+        'filoquent.maintenance.models' => [PathDocument::class],
+        'filoquent.maintenance.signing_key' => 'path-fixture-key-only',
+        'filoquent.maintenance.aliases' => [
+            Filoquent::ownerAlias(LegacyPathDocument::class, 'attachment', PathDocument::class, 'attachment', disk: 'path-uploads', basePath: 'assets'),
+            Filoquent::ownerAlias(LegacyPathDocument::class, 'other_attachment', PathDocument::class, 'other_attachment', disk: 'path-uploads', basePath: 'assets'),
+        ],
+    ]);
     Storage::fake('path-uploads');
     Schema::create('path_documents', function (Blueprint $table): void {
         $table->id();
         $table->json('attachment')->nullable();
+        $table->indexFiloquentColumn('attachment');
         $table->json('other_attachment')->nullable();
+        $table->indexFiloquentColumn('other_attachment');
         $table->timestamps();
         $table->softDeletes();
     });
@@ -25,7 +38,7 @@ beforeEach(function (): void {
     Artisan::call('migrate', ['--force' => true]);
 });
 
-it('reads and retires prior uploads after a class rename and base path change', function (): void {
+it('reads and discovers prior uploads after a class rename and storage change', function (): void {
     $legacy = LegacyPathDocument::query()->create(['attachment' => __FILE__, 'other_attachment' => __FILE__]);
     $old = $legacy->attachment->default();
     $other = $legacy->other_attachment->default();
@@ -42,22 +55,22 @@ it('reads and retires prior uploads after a class rename and base path change', 
     $current->setAttribute('attachment', UploadedFile::fake()->createWithContent('replacement.txt', 'new report'));
     $current->save();
     $replacement = $current->attachment->default();
-    expect($old->exists())->toBeFalse()
+    expect($old->exists())->toBeTrue()
         ->and($other->exists())->toBeTrue()
         ->and($other->filesystem)->toBe('path-uploads')
         ->and($replacement->filesystem)->toBe('future-uploads')
         ->and($replacement->path)->toStartWith('new-root/'.hash('sha1', PathDocument::class.'::attachment').'/');
 
     $current->forceDelete();
-    expect($replacement->exists())->toBeFalse()
-        ->and($other->exists())->toBeFalse()
-        ->and(DB::table('filoquent_uploads')->count())->toBe(0);
+    expect($replacement->exists())->toBeTrue()
+        ->and($other->exists())->toBeTrue()
+        ->and(Artisan::call('filoquent:gc', ['--apply' => true]))->toBe(0)
+        ->and(DB::table('filoquent_quarantine')->pluck('path')->all())->toEqualCanonicalizing([$old->path, $other->path, $replacement->path]);
 });
 
 it('preserves recorded paths and ownership through reads saves and soft deletion after configuration and model changes', function (): void {
     $legacy = LegacyPathDocument::query()->create(['attachment' => UploadedFile::fake()->createWithContent('report.txt', 'original report')]);
     $manifest = $legacy->fresh()->getRawOriginal('attachment');
-    $receipts = DB::table('filoquent_uploads')->get()->toArray();
     $files = Storage::disk('path-uploads')->allFiles();
     Storage::fake('future-uploads');
     config(['filoquent.filesystem' => 'future-uploads', 'filoquent.base_path' => 'future-root']);
@@ -72,11 +85,12 @@ it('preserves recorded paths and ownership through reads saves and soft deletion
     $retained = PathDocument::withTrashed()->whereKey($legacy->getKey())->firstOrFail();
     expect($retained->trashed())->toBeTrue()
         ->and($retained->getRawOriginal('attachment'))->toBe($manifest)
-        ->and(DB::table('filoquent_uploads')->get()->toArray())->toEqual($receipts)
+        ->and(DB::table('filoquent_quarantine')->count())->toBe(0)
         ->and(Storage::disk('path-uploads')->allFiles())->toBe($files)
         ->and(Storage::disk('future-uploads')->allFiles())->toBe([]);
 
     $retained->forceDelete();
-    expect($asset->exists())->toBeFalse()
-        ->and(DB::table('filoquent_uploads')->count())->toBe(0);
+    expect(Artisan::call('filoquent:gc', ['--apply' => true]))->toBe(0)
+        ->and(DB::table('filoquent_quarantine')->value('path'))->toBe($asset->path)
+        ->and($asset->exists())->toBeTrue();
 });

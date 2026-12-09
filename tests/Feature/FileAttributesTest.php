@@ -105,7 +105,8 @@ it('runs the documented first upload with an attribute or the existing cast', fu
     expect($asset?->exists())->toBeTrue()
         ->and(Storage::disk('local')->get($asset->path))->toBe('Hello Filoquent')
         ->and($saved?->getAttribute('enabled'))->toBeTrue()
-        ->and(DB::table('filoquent_uploads')->value('state'))->toBe('active');
+        ->and(DB::table('filoquent_quarantine')->count())->toBe(0)
+        ->and(Str::isUuid(basename(dirname($asset->path)), 4))->toBeTrue();
 
     if ($attribute) {
         expect(basename($asset->path))->toBe('report.txt');
@@ -121,7 +122,8 @@ it('registers multiple fields and encodes filename configuration through the exi
     $document->save();
 
     expect(basename($document->fresh()?->getAttribute('cover')?->default()?->path))->toBe('cover-final.txt')
-        ->and(DB::table('filoquent_uploads')->count())->toBe(2);
+        ->and(Storage::disk('local')->get($document->fresh()?->getAttribute('attachment')?->default()?->path))->toBe('report')
+        ->and(Storage::disk('local')->get($document->fresh()?->getAttribute('cover')?->default()?->path))->toBe('cover');
 });
 
 it('inherits declarations and lets a child replace a parent declaration', function (): void {
@@ -164,10 +166,11 @@ it('runs middleware variants through the same lifecycle as casts', function (): 
     $document->setAttribute('attachment', UploadedFile::fake()->createWithContent('source.txt', 'variants'));
     $document->save();
 
-    expect(Storage::disk('local')->get($document->fresh()?->getAttribute('attachment')?->get('preview')?->path))->toBe('variants')
-        ->and(Storage::disk('local')->allFiles())->toHaveCount(2);
+    $assets = $document->fresh()?->getAttribute('attachment');
+    expect(Storage::disk('local')->get($assets?->get('preview')?->path))->toBe('variants')
+        ->and(array_keys($assets?->all() ?? []))->toEqualCanonicalizing(['original', 'preview']);
     $document->delete();
-    expect(Storage::disk('local')->allFiles())->toBeEmpty();
+    Storage::disk('local')->assertExists([$assets?->default()?->path, $assets?->get('preview')?->path]);
 });
 
 it('preserves existing assets through replacement rollback and excludes files from replication', function (): void {
@@ -192,7 +195,7 @@ it('preserves existing assets through replacement rollback and excludes files fr
     $document->setAttribute('attachment', null);
     $document->save();
     expect($document->fresh()?->getAttribute('attachment'))->toBeNull();
-    Storage::disk('local')->assertMissing($first);
+    Storage::disk('local')->assertExists($first);
 });
 
 it('rejects duplicate declarations before writing files or rows', function (): void {

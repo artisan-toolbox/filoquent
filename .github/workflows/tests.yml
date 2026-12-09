@@ -68,43 +68,6 @@ jobs:
       - name: Test Suite
         run: php vendor/bin/maintainer quality:check --no-interaction --strict --tool=pest
 
-  redis-journal:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        php: ['8.5', '8.6']
-        stability: [prefer-lowest, prefer-stable]
-    name: SQLite Redis journal - P${{ matrix.php }} - L13 - ${{ matrix.stability }}
-    services:
-      redis:
-        image: redis:7.4-alpine
-        ports:
-          - 6379/tcp
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: ./.github/actions/setup
-        with:
-          php-version: ${{ matrix.php }}
-          stability: ${{ matrix.stability }}
-          extensions: pdo_sqlite, redis
-
-      - name: Test Redis journal integration
-        env:
-          FILOQUENT_TEST_REDIS_HOST: 127.0.0.1
-          FILOQUENT_TEST_REDIS_PORT: ${{ job.services.redis.ports['6379'] }}
-        run: php vendor/bin/pest --group=redis
-
   mysql:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -128,15 +91,6 @@ jobs:
           --health-interval 10s
           --health-timeout 5s
           --health-retries 10
-      redis:
-        image: redis:7.4-alpine
-        ports:
-          - 6379/tcp
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -147,18 +101,16 @@ jobs:
         with:
           php-version: ${{ matrix.php }}
           stability: ${{ matrix.stability }}
-          extensions: pdo_sqlite, pdo_mysql, redis
+          extensions: pdo_sqlite, pdo_mysql
 
       - name: Test Suite
         env:
-          FILOQUENT_TEST_REDIS_HOST: 127.0.0.1
           MAINTAINER_PEST_PROCESSES: '2'
           FILOQUENT_TEST_DATABASE_DRIVER: mysql
           FILOQUENT_TEST_MYSQL_HOST: 127.0.0.1
           FILOQUENT_TEST_MYSQL_DATABASE: filoquent_test
           FILOQUENT_TEST_MYSQL_USERNAME: root
           FILOQUENT_TEST_MYSQL_PASSWORD: filoquent_test
-          FILOQUENT_TEST_REDIS_PORT: ${{ job.services.redis.ports['6379'] }}
           FILOQUENT_TEST_MYSQL_PORT: ${{ job.services.mysql.ports['3306'] }}
         run: php vendor/bin/maintainer quality:check --no-interaction --strict --tool=pest
 
@@ -185,15 +137,6 @@ jobs:
           --health-interval 10s
           --health-timeout 5s
           --health-retries 10
-      redis:
-        image: redis:7.4-alpine
-        ports:
-          - 6379/tcp
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -204,17 +147,15 @@ jobs:
         with:
           php-version: ${{ matrix.php }}
           stability: ${{ matrix.stability }}
-          extensions: pdo_sqlite, pdo_pgsql, redis
+          extensions: pdo_sqlite, pdo_pgsql
 
       - name: Test Suite
         env:
-          FILOQUENT_TEST_REDIS_HOST: 127.0.0.1
           MAINTAINER_PEST_PROCESSES: '2'
           FILOQUENT_TEST_DATABASE_DRIVER: pgsql
           FILOQUENT_TEST_PGSQL_HOST: 127.0.0.1
           FILOQUENT_TEST_PGSQL_DATABASE: filoquent_test
           FILOQUENT_TEST_PGSQL_USERNAME: filoquent
           FILOQUENT_TEST_PGSQL_PASSWORD: filoquent
-          FILOQUENT_TEST_REDIS_PORT: ${{ job.services.redis.ports['6379'] }}
           FILOQUENT_TEST_PGSQL_PORT: ${{ job.services.postgres.ports['5432'] }}
         run: php vendor/bin/maintainer quality:check --no-interaction --strict --tool=pest

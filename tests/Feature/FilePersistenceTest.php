@@ -6,6 +6,7 @@ use ArtisanToolbox\Filoquent\Casts\AsFile;
 use ArtisanToolbox\Filoquent\Concerns\HasFiloquent;
 use ArtisanToolbox\Filoquent\Enums\FileNaming;
 use ArtisanToolbox\Filoquent\Exceptions\FiloquentException;
+use ArtisanToolbox\Filoquent\Filoquent;
 use Illuminate\Database\Eloquent\Attributes\Unguarded;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\SoftDeletes;
@@ -36,7 +37,11 @@ class PersistenceUser extends Model
 
 beforeEach(function (): void {
     Storage::fake('local');
-    config(['filoquent.filesystem' => 'local']);
+    config([
+        'filoquent.filesystem' => 'local',
+        'filoquent.maintenance.models' => [PersistenceUser::class],
+        'filoquent.maintenance.signing_key' => 'persistence-fixture-key-only',
+    ]);
 
     Artisan::call('migrate');
     Schema::create('persistence_users', function (Blueprint $table): void {
@@ -57,7 +62,7 @@ it('uses the Laravel default disk when the package disk is explicitly null', fun
         ->and($asset?->exists())->toBeTrue();
 });
 
-it('publishes the last assigned upload only when saving and retires its exact files', function (): void {
+it('publishes the last assigned upload only when saving and retains replaced files for quarantine', function (): void {
     $model = new PersistenceUser;
     $model->avatar = UploadedFile::fake()->createWithContent('old.txt', 'discard');
     $model->avatar = UploadedFile::fake()->createWithContent('first.txt', 'first');
@@ -77,17 +82,19 @@ it('publishes the last assigned upload only when saving and retires its exact fi
     $second = $model->fresh()?->getAttribute('avatar')?->default()?->path;
     expect($second)->toBeString()->not->toBe($first)
         ->and(Storage::disk('local')->get($second))->toBe('second');
-    Storage::disk('local')->assertMissing($first);
+    Storage::disk('local')->assertExists($first);
 
     $model->deleteQuietly();
     Storage::disk('local')->assertExists($second);
     $model->restore();
     expect($model->fresh()?->getAttribute('avatar')?->default()?->path)->toBe($second);
     $model->forceDeleteQuietly();
-    Storage::disk('local')->assertMissing($second);
+    Storage::disk('local')->assertExists($second);
+    expect(Artisan::call('filoquent:gc', ['--apply' => true]))->toBe(0)
+        ->and(DB::table('filoquent_quarantine')->pluck('path')->all())->toEqualCanonicalizing([$first, $second]);
 });
 
-it('preserves a committed upload across an outer rollback and retries retirement after commit', function (): void {
+it('preserves a committed upload across an outer rollback and discovers its removal after commit', function (): void {
     $model = PersistenceUser::query()->create(['avatar' => __FILE__]);
     $first = $model->getAttribute('avatar')?->default()?->path;
     DB::beginTransaction();
@@ -104,11 +111,11 @@ it('preserves a committed upload across an outer rollback and retries retirement
         $model->save();
     });
 
-    Artisan::call('filoquent:prune');
+    expect(Artisan::call('filoquent:gc', ['--apply' => true]))->toBe(0)
+        ->and(DB::table('filoquent_quarantine')->value('path'))->toBe($first);
     Storage::disk('local')->assertExists($first);
     expect(Artisan::call('filoquent:prune', ['--apply' => true]))->toBe(0);
-    Storage::disk('local')->assertMissing($first);
-    expect(Artisan::call('filoquent:prune', ['--apply' => true]))->toBe(0);
+    Storage::disk('local')->assertExists($first);
 });
 
 it('writes nothing when model creation or update is vetoed and permits a quiet retry', function (): void {
@@ -118,10 +125,12 @@ it('writes nothing when model creation or update is vetoed and permits a quiet r
         ->and(Storage::disk('local')->allFiles())->toBeEmpty();
     expect($model->saveQuietly())->toBeTrue();
     $original = $model->getAttribute('avatar')?->default()?->path;
+    $files = Storage::disk('local')->allFiles();
     PersistenceUser::updating(fn () => false);
     $model->avatar = __FILE__;
     expect($model->save())->toBeFalse()
-        ->and(Storage::disk('local')->allFiles())->toBe([$original]);
+        ->and($model->fresh()?->getAttribute('avatar')?->default()?->path)->toBe($original)
+        ->and(Storage::disk('local')->allFiles())->toBe($files);
 });
 
 it('rejects a stale or partially selected replacement before storing new bytes', function (): void {
@@ -137,7 +146,8 @@ it('rejects a stale or partially selected replacement before storing new bytes',
     }
     expect(Storage::disk('local')->allFiles())->toBe($files);
     $stale->forceDelete();
-    expect(Storage::disk('local')->allFiles())->toBeEmpty();
+    expect(PersistenceUser::withTrashed()->count())->toBe(0)
+        ->and(Storage::disk('local')->allFiles())->toBe($files);
 });
 
 it('excludes file ownership when replicating and rejects arbitrary metadata', function (): void {
@@ -160,17 +170,23 @@ it('restores pending state when a saved observer throws', function (): void {
         ->and($model->getAttribute('avatar')?->default()?->path)->toBe($old);
     Storage::disk('local')->assertExists($old);
     $model->saveQuietly();
-    Storage::disk('local')->assertMissing($old);
+    expect($model->fresh()?->getAttribute('avatar')?->default()?->path)->not->toBe($old);
+    Storage::disk('local')->assertExists($old);
 });
 
-it('retires previously owned uploads after the configured base path changes', function (): void {
+it('finds an orphan in a configured historical base path', function (): void {
     $model = PersistenceUser::query()->create(['avatar' => __FILE__]);
     $path = $model->getAttribute('avatar')->default()->path;
-    config(['filoquent.base_path' => 'new-root']);
+    config([
+        'filoquent.base_path' => 'new-root',
+        'filoquent.maintenance.aliases' => [Filoquent::ownerAlias(PersistenceUser::class, 'avatar', PersistenceUser::class, 'avatar', basePath: 'assets')],
+    ]);
 
     $model->avatar = null;
     $model->save();
-    Storage::disk('local')->assertMissing($path);
+    expect(Artisan::call('filoquent:gc', ['--apply' => true]))->toBe(0)
+        ->and(DB::table('filoquent_quarantine')->value('path'))->toBe($path);
+    Storage::disk('local')->assertExists($path);
 });
 
 it('rolls back observer side effects when a saving listener vetoes publication', function (): void {
@@ -186,7 +202,7 @@ it('rolls back observer side effects when a saving listener vetoes publication',
         ->and(Storage::disk('local')->allFiles())->toBeEmpty();
 });
 
-it('retains unknown manifests and only deletes exact owned files', function (): void {
+it('keeps a referenced upload and quarantines only exact owned files after the owner is removed', function (): void {
     $model = PersistenceUser::query()->create(['avatar' => __FILE__]);
     $path = $model->getAttribute('avatar')->default()->path;
     $borrower = PersistenceUser::query()->create();
@@ -197,33 +213,35 @@ it('retains unknown manifests and only deletes exact owned files', function (): 
     $neighbor = dirname($path).'/unmanaged.txt';
     Storage::disk('local')->put($neighbor, 'keep');
     $model->forceDelete();
-    Storage::disk('local')->assertMissing($path)->assertExists($neighbor);
+    expect(Artisan::call('filoquent:gc', ['--apply' => true]))->toBe(0)
+        ->and(DB::table('filoquent_quarantine')->pluck('path')->all())->toBe([$path]);
+    Storage::disk('local')->assertExists([$path, $neighbor]);
 });
 
-it('retries a failed storage deletion without losing the committed replacement', function (): void {
+it('retains a committed upload when replacement storage fails and allows a fresh retry', function (): void {
     $model = PersistenceUser::query()->create(['avatar' => __FILE__]);
     $first = $model->getAttribute('avatar')->default()->path;
     $disk = Storage::disk('local');
     $refusing = new class($disk->getDriver(), $disk->getAdapter(), $disk->getConfig()) extends FilesystemAdapter
     {
-        /** @param string|array<int, string> $paths */
-        public function delete($paths): bool
+        public function put($path, $contents, $options = []): bool
         {
             return false;
         }
     };
     Storage::set('local', $refusing);
     $model->avatar = __FILE__;
+    expect(fn () => $model->save())->toThrow(FiloquentException::class, 'Unable to write an asset')
+        ->and($model->fresh()?->getAttribute('avatar')->default()->path)->toBe($first);
+    $disk->assertExists($first);
+    Storage::set('local', $disk);
     expect($model->save())->toBeTrue();
     $second = $model->fresh()?->getAttribute('avatar')->default()->path;
+    expect($second)->not->toBe($first);
     $disk->assertExists([$first, $second]);
-    expect(Artisan::call('filoquent:prune', ['--apply' => true]))->toBe(1);
-    Storage::set('local', $disk);
-    expect(Artisan::call('filoquent:prune', ['--apply' => true]))->toBe(0);
-    $disk->assertMissing($first)->assertExists($second);
 });
 
-it('keeps each transaction and its retirements on the model connection', function (): void {
+it('keeps file mutations on the model connection', function (): void {
     config(['database.connections.filoquent_tenant' => ['driver' => 'sqlite', 'database' => ':memory:']]);
     Artisan::call('migrate', ['--database' => 'filoquent_tenant']);
     Schema::connection('filoquent_tenant')->create('persistence_users', function (Blueprint $table): void {
@@ -247,7 +265,8 @@ it('keeps each transaction and its retirements on the model connection', functio
     Storage::disk('local')->assertExists($first);
     $tenant->rollBack();
     expect($model->fresh()?->getAttribute('avatar')->default()->path)->toBe($first)
-        ->and(DB::table('filoquent_uploads')->count())->toBe(0);
+        ->and(DB::table('persistence_users')->count())->toBe(0)
+        ->and($tenant->table('persistence_users')->count())->toBe(1);
     Storage::disk('local')->assertExists($first);
 });
 
@@ -273,7 +292,7 @@ it('resets force deletion after an observer throws so a soft delete retry keeps 
     Storage::disk('local')->assertExists($first);
 });
 
-it('retires the final upload when a deleting observer replaces it through another instance', function (): void {
+it('discovers both orphaned uploads when a deleting observer replaces the original', function (): void {
     $model = PersistenceUser::query()->create(['avatar' => __FILE__]);
     PersistenceUser::deleting(function (PersistenceUser $deleting): void {
         $other = $deleting->fresh();
@@ -281,7 +300,8 @@ it('retires the final upload when a deleting observer replaces it through anothe
         $other->saveQuietly();
     });
     expect($model->forceDelete())->toBeTrue()
-        ->and(Artisan::call('filoquent:prune', ['--apply' => true]))->toBe(0)
-        ->and(DB::table('filoquent_uploads')->count())->toBe(0)
-        ->and(Storage::disk('local')->allFiles())->toBeEmpty();
+        ->and(Artisan::call('filoquent:gc', ['--apply' => true]))->toBe(0);
+    $paths = DB::table('filoquent_quarantine')->pluck('path')->all();
+    expect($paths)->toHaveCount(2);
+    Storage::disk('local')->assertExists($paths);
 });

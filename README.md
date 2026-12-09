@@ -27,7 +27,7 @@ composer require 'artisan-toolbox/filoquent:@beta'
 php artisan migrate
 ```
 
-Add a nullable JSON column using `$table->filoquent('attachment')->nullable()` and configure its model:
+Add a nullable file column using `$table->filoquent('attachment')->nullable()` and configure its model. On MySQL, PostgreSQL, and SQLite, the migration also indexes the upload UUID.
 
 ```php
 use ArtisanToolbox\Filoquent\Casts\AsFile;

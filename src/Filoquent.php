@@ -13,6 +13,22 @@ class Filoquent implements Versionable, WithReadmeHead
 {
     public const string VERSION = '1.0.0-beta.8';
 
+    /** @return array{from_model: string, from_column: string, to_model: string, to_column: string, disk?: string, base_path?: string} */
+    public static function ownerAlias(string $fromModel, string $fromColumn, string $toModel, string $toColumn, ?string $disk = null, ?string $basePath = null): array
+    {
+        $alias = ['from_model' => $fromModel, 'from_column' => $fromColumn, 'to_model' => $toModel, 'to_column' => $toColumn];
+
+        if ($disk !== null) {
+            $alias['disk'] = $disk;
+        }
+
+        if ($basePath !== null) {
+            $alias['base_path'] = $basePath;
+        }
+
+        return $alias;
+    }
+
     public function readmeHead(): Head
     {
         return (new Head)

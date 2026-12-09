@@ -11,41 +11,24 @@ use ArtisanToolbox\Filoquent\Exceptions\FiloquentException;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Str;
-use Throwable;
 
 /** @internal */
 final class Persistence
 {
-    /** @var array<string, array{id: string, assets: Assets}|null> */
+    /** @var array<string, Assets|null> */
     private array $published = [];
-
-    /** @var array<string, UploadIntent> */
-    private array $intents = [];
-
-    /** @var array<string, string> */
-    private array $extensions = [];
-
-    /** @var list<string> */
-    public array $retired = [];
-
-    /** @var list<string> */
-    public array $deletingColumns = [];
-
-    public ?object $deletingRow = null;
 
     public static function subpath(Model $model, string $attribute): string
     {
-        $prefix = config('filoquent.base_path').'/'.hash('sha1', $model::class.'::'.$attribute);
+        $prefix = config('filoquent.base_path').'/'.self::routeHash($model::class, $attribute);
         Asset::validatePath($prefix);
 
         return $prefix;
     }
 
-    public static function directory(Model $model, string $id, string $attribute): string
+    public static function routeHash(string $model, string $attribute): string
     {
-        throw_unless(Str::isUuid($id, 7), FiloquentException::class, 'An upload directory requires a UUIDv7.');
-
-        return self::subpath($model, $attribute).'/'.$id;
+        return hash('sha1', ltrim($model, '\\').'::'.$attribute);
     }
 
     /** @return list<string> */
@@ -92,27 +75,25 @@ final class Persistence
 
                 continue;
             }
+
             $this->published[$key] = null;
             $prepared[$key] = null;
 
-            if ($assignment->upload !== null) {
-                $id = (string) Str::uuid7();
-                $filesystem = config('filoquent.filesystem') ?? config('filesystems.default');
-                $assets = resolve(FileWriter::class)->store(
-                    $assignment->upload, $filesystem, self::directory($model, $id, $key),
-                    $assignment->naming, $assignment->name, $assignment->middleware,
-                    RedisUploadJournal::enabled() ? function (Assets $assets) use ($model, $key, $id): void {
-                        $intent = UploadIntent::forModel($model, $key, $id, $assets);
-                        UploadLedger::reserve($model, $intent);
-                        resolve(RedisUploadJournal::class)->record($intent);
-                        $this->intents[$key] = $intent;
-                    } : null,
-                );
-                $this->published[$key] = ['id' => $id, 'assets' => $assets];
-                $prepared[$key] = json_encode($assets, JSON_THROW_ON_ERROR);
+            if ($assignment->upload === null) {
+                continue;
             }
 
-            $this->retire($model, $current?->{$key});
+            $id = (string) Str::uuid();
+            $filesystem = config('filoquent.filesystem') ?? config('filesystems.default');
+            $manifest = new ManagedManifest(self::subpath($model, $key), $id, $filesystem);
+            PublicationGuard::take($model->getConnection(), $id, $model->getTable(), $model->getKeyName());
+
+            $assets = resolve(FileWriter::class)->store(
+                $assignment->upload, $filesystem, $manifest->directory(),
+                $assignment->naming, $assignment->name, $assignment->middleware,
+            );
+            $this->published[$key] = $assets;
+            $prepared[$key] = $manifest->encode($assets);
         }
 
         return $prepared;
@@ -121,33 +102,35 @@ final class Persistence
     private function extend(Model $model, string $key, PendingUpload $assignment): string
     {
         $existing = $assignment->existing ?? throw new FiloquentException('Regeneration requires an existing manifest.');
-        $parent = UploadLedger::lockForExtension($model, $key, $existing);
-        $id = (string) Str::uuid7();
-        $directory = UploadLedger::generationDirectory($parent, $existing).'/variants/'.$id;
+        $manifest = ManagedManifest::fromAssets($existing);
+        PublicationGuard::take($model->getConnection(), $manifest->upload, $model->getTable(), $model->getKeyName());
+        $currentHash = self::routeHash($model::class, $key);
+
+        if (basename($manifest->root) !== $currentHash) {
+            $scope = array_find(resolve(ManagedScopes::class)->all(), fn (ManagedScope $route): bool => $route->model === $model::class
+                && $route->column === $key && $route->connection === $model->getConnection() && $route->disk === $manifest->disk && $route->prefix === $manifest->root);
+            throw_if($scope === null, FiloquentException::class, 'Register the historical owner route before regenerating variants.');
+        }
+
+        $connection = $model->getConnection();
+
+        if (in_array($connection->getDriverName(), ['sqlite', 'pgsql', 'mysql'], true)) {
+            $matches = ManagedIndex::lookup($connection, $model->getTable(), $key, [$manifest->upload]);
+            throw_if(count($matches) > 1, FiloquentException::class, 'An upload referenced by multiple owners cannot regenerate variants.');
+        }
         $additions = resolve(FileWriter::class)->storeMissing(
-            $existing, $assignment->keys, $directory,
+            $existing, $assignment->keys, $manifest->directory().'/variants/'.Str::uuid(),
             $assignment->middleware ?? throw new FiloquentException('Regeneration requires middleware.'), $assignment->source,
-            RedisUploadJournal::enabled() ? function (Assets $assets) use ($model, $key, $id, $parent): void {
-                $intent = UploadIntent::forModel($model, $key, $id, $assets, $parent);
-                UploadLedger::reserve($model, $intent);
-                resolve(RedisUploadJournal::class)->record($intent);
-                $this->intents[$key] = $intent;
-            } : null,
         );
 
-        if ($additions === null) {
-            return json_encode($existing, JSON_THROW_ON_ERROR);
-        }
         $merged = $existing->all();
-        foreach ($additions->all() as $variant => $asset) {
+        foreach ($additions?->all() ?? [] as $variant => $asset) {
             $merged[$variant] = new Asset($asset->filesystem, $asset->path, false);
         }
         $assets = new Assets($merged);
-        $model->getConnection()->table('filoquent_uploads')->where('id', $parent)->update(['manifest' => json_encode($assets, JSON_THROW_ON_ERROR), 'orphaned_at' => null]);
-        $this->published[$key] = ['id' => $parent, 'assets' => $assets];
-        $this->extensions[$key] = $id;
+        $this->published[$key] = $assets;
 
-        return json_encode($assets, JSON_THROW_ON_ERROR);
+        return $manifest->encode($assets);
     }
 
     public function finish(Model $model): void
@@ -161,31 +144,8 @@ final class Persistence
         if ($current !== null) {
             self::syncOwnerKey($model, $current->{$model->getKeyName()});
         }
-        foreach ($this->published as $key => $generation) {
-            throw_if($current === null || ! AsFile::matches(AsFile::decode($current->{$key}), $generation['assets'] ?? null), FiloquentException::class, "The model did not persist the expected {$key} manifest.");
-
-            if ($generation !== null) {
-                if (isset($this->intents[$key])) {
-                    $intent = $this->intents[$key];
-                    UploadLedger::confirm($model, $intent);
-                    $connection = $model->getConnection();
-                    $connection->afterCommit(static function () use ($connection, $intent): void {
-                        try {
-                            if ($connection->transactionLevel() === 0 && UploadLedger::scope($connection) === $intent->scope
-                                && UploadLedger::committed($connection, $intent)) {
-                                resolve(RedisUploadJournal::class)->acknowledge($intent->scope, $intent->id, $intent->encode());
-                            }
-                        } catch (Throwable $exception) {
-                            try {
-                                report($exception);
-                            } catch (Throwable) {
-                            }
-                        }
-                    });
-                } elseif (! isset($this->extensions[$key])) {
-                    UploadLedger::activate($model, $key, $generation['id'], $generation['assets']);
-                }
-            }
+        foreach ($this->published as $key => $assets) {
+            throw_if($current === null || ! AsFile::matches(AsFile::decode($current->{$key}), $assets), FiloquentException::class, "The model did not persist the expected {$key} manifest.");
         }
     }
 
@@ -193,16 +153,5 @@ final class Persistence
     {
         $model->setRawAttributes(array_replace($model->getAttributes(), [$model->getKeyName() => $key]));
         $model->syncOriginalAttribute($model->getKeyName());
-    }
-
-    public function retire(Model $model, mixed $raw): void
-    {
-        if (($assets = AsFile::decode($raw)) !== null) {
-            $id = UploadLedger::retire($model, $assets);
-
-            if ($id !== null) {
-                $this->retired[] = $id;
-            }
-        }
     }
 }

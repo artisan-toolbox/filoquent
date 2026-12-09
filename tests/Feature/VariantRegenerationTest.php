@@ -8,12 +8,10 @@ use ArtisanToolbox\Filoquent\Attributes\RegenerateMissing;
 use ArtisanToolbox\Filoquent\Casts\AsFile;
 use ArtisanToolbox\Filoquent\Concerns\HasFiloquent;
 use ArtisanToolbox\Filoquent\Exceptions\FiloquentException;
+use ArtisanToolbox\Filoquent\Filoquent;
 use ArtisanToolbox\Filoquent\Middleware;
-use ArtisanToolbox\Filoquent\Support\OwnerTables;
-use ArtisanToolbox\Filoquent\Support\RedisUploadJournal;
-use ArtisanToolbox\Filoquent\Support\UploadLedger;
-use ArtisanToolbox\Filoquent\Tests\Fixtures\InMemoryUploadJournal;
 use ArtisanToolbox\Filoquent\Upload;
+use Illuminate\Database\Eloquent\Attributes\Table;
 use Illuminate\Database\Eloquent\Attributes\Unguarded;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Schema\Blueprint;
@@ -38,6 +36,15 @@ class RegenerationDocument extends Model
     protected function casts(): array
     {
         return ['image' => AsFile::class];
+    }
+}
+
+#[Table(name: 'regeneration_documents')]
+class RenamedRegenerationDocument extends RegenerationDocument
+{
+    protected function casts(): array
+    {
+        return ['renamed_image' => AsFile::using(middleware: RegenerationMiddleware::class)];
     }
 }
 
@@ -69,7 +76,11 @@ class AlternateSourceMiddleware extends RegenerationMiddleware {}
 
 beforeEach(function (): void {
     Storage::fake('local');
-    config(['filoquent.filesystem' => 'local']);
+    config([
+        'filoquent.filesystem' => 'local',
+        'filoquent.maintenance.models' => [RegenerationDocument::class],
+        'filoquent.maintenance.signing_key' => 'regeneration-fixture-key-only',
+    ]);
     Artisan::call('migrate');
     Schema::create('regeneration_documents', function (Blueprint $table): void {
         $table->id();
@@ -97,13 +108,14 @@ it('regenerates only requested absent keys and preserves original paths bytes an
         ->and($assets->toArray()['original'])->toBe($original['original'])
         ->and($assets->get('thumb')?->default)->toBeFalse()
         ->and(Storage::disk('local')->get($assets->get('thumb')->path))->toBe('original bytes')
-        ->and(Storage::disk('local')->allFiles())->toHaveCount(2)
-        ->and(DB::table('filoquent_uploads')->count())->toBe(1)
-        ->and(Assets::fromArray(json_decode(DB::table('filoquent_uploads')->value('manifest'), true, flags: JSON_THROW_ON_ERROR))->toArray())->toEqualCanonicalizing($assets->toArray());
+        ->and(regenerationFiles())->toHaveCount(2)
+        ->and($document->fresh()?->image->toArray())->toEqualCanonicalizing($assets->toArray());
     $document->image->regenerateMissing(['original', 'thumb']);
     expect(resolve(RegenerationMiddleware::class)->calls)->toBe(1);
     $document->delete();
-    expect(Storage::disk('local')->allFiles())->toBeEmpty();
+    expect(Artisan::call('filoquent:gc', ['--apply' => true]))->toBe(0)
+        ->and(DB::table('filoquent_quarantine')->pluck('path')->all())->toEqualCanonicalizing([$original['original']['path'], $assets->get('thumb')->path]);
+    Storage::disk('local')->assertExists([$original['original']['path'], $assets->get('thumb')->path]);
 });
 
 it('generates a fallback key before returning and returns null for unsupported keys', function (bool $magic): void {
@@ -117,7 +129,7 @@ it('generates a fallback key before returning and returns null for unsupported k
         ->and($assets->get('thumb')?->path)->toBe($thumb->path)
         ->and(resolve(FallbackRegenerationMiddleware::class)->calls)->toBe(1)
         ->and($assets->get('unsupported'))->toBeNull()
-        ->and(Storage::disk('local')->allFiles())->toHaveCount(2);
+        ->and(regenerationFiles())->toHaveCount(2);
 })->with([false, true]);
 
 it('keeps missing reads passive without the middleware attribute', function (): void {
@@ -125,7 +137,7 @@ it('keeps missing reads passive without the middleware attribute', function (): 
     expect($document->image->get('thumb'))->toBeNull()
         ->and($document->image->thumb)->toBeNull()
         ->and(resolve(RegenerationMiddleware::class)->calls)->toBe(0)
-        ->and(Storage::disk('local')->allFiles())->toHaveCount(1);
+        ->and(regenerationFiles())->toHaveCount(1);
 });
 
 it('does not save unrelated dirty attributes during regeneration or fallback', function (bool $fallback): void {
@@ -134,7 +146,7 @@ it('does not save unrelated dirty attributes during regeneration or fallback', f
     expect(fn () => $fallback ? $document->image->get('thumb') : $document->image->regenerateMissing(['thumb']))->toThrow(FiloquentException::class, 'Save or discard')
         ->and($document->fresh()?->title)->toBeNull()
         ->and($document->title)->toBe('unsaved')
-        ->and(Storage::disk('local')->allFiles())->toHaveCount(1);
+        ->and(regenerationFiles())->toHaveCount(1);
 })->with([false, true]);
 
 it('rejects stale snapshots before running middleware', function (): void {
@@ -143,9 +155,10 @@ it('rejects stale snapshots before running middleware', function (): void {
     $document->setAttribute('image', UploadedFile::fake()->createWithContent('other.txt', 'replacement'));
     $document->save();
     $calls = resolve(RegenerationMiddleware::class)->calls;
+    $files = regenerationFiles();
     expect(fn () => $stale->regenerateMissing(['thumb']))->toThrow(FiloquentException::class)
         ->and(resolve(RegenerationMiddleware::class)->calls)->toBe($calls)
-        ->and(Storage::disk('local')->allFiles())->toHaveCount(3);
+        ->and(regenerationFiles())->toBe($files);
 });
 
 it('keeps recorded filesystem and directory after configuration changes', function (): void {
@@ -157,7 +170,7 @@ it('keeps recorded filesystem and directory after configuration changes', functi
         ->and($assets->get('thumb')?->path)->toStartWith(dirname($original->path).'/')
         ->and($assets->default()?->path)->toBe($original->path);
     $document->delete();
-    expect(Storage::disk('local')->allFiles())->toBeEmpty();
+    expect(regenerationFiles())->toContain($original->path);
 });
 
 it('does not recreate a missing physical file when its key is already recorded', function (): void {
@@ -177,40 +190,23 @@ it('requires a bound model middleware and a retained readable source', function 
     expect(fn () => $document->image->regenerateMissing(['thumb'], source: 'missing'))->toThrow(FiloquentException::class);
     Storage::disk('local')->delete($document->image->default()->path);
     expect(fn () => $document->image->regenerateMissing(['thumb']))->toThrow(FiloquentException::class);
-    expect(Storage::disk('local')->allFiles())->toBeEmpty();
+    expect(regenerationFiles())->toBeEmpty();
 });
 
-it('recovers only additions after an observer failure through the journal', function (): void {
+it('discovers only abandoned additions after an observer rejects the owner update', function (): void {
     $document = regenerationDocument();
-    config(['filoquent.redis.database' => 2]);
-    app()->instance(RedisUploadJournal::class, new InMemoryUploadJournal);
     $original = $document->image->toArray();
     RegenerationDocument::saved(fn () => throw new RuntimeException('observer failed'));
+
     expect(fn () => $document->image->regenerateMissing(['thumb']))->toThrow(RuntimeException::class, 'observer failed')
         ->and($document->image->toArray())->toBe($original)
         ->and($document->fresh()?->image->toArray())->toBe($original)
-        ->and(Storage::disk('local')->allFiles())->toHaveCount(2);
-    expect(Artisan::call('filoquent:gc', ['--apply' => true]))->toBe(0);
-    $this->travel(24)->hours();
-    expect(Artisan::call('filoquent:gc', ['--apply' => true]))->toBe(0)
-        ->and(Storage::disk('local')->allFiles())->toBe([$original['original']['path']]);
-});
+        ->and(regenerationFiles())->toHaveCount(2);
 
-it('keeps committed additions live when journal acknowledgment is retried', function (): void {
-    $document = regenerationDocument();
-    config(['filoquent.redis.database' => 2]);
-    $journal = new InMemoryUploadJournal;
-    app()->instance(RedisUploadJournal::class, $journal);
-    $journal->failAcknowledgment = true;
-    $assets = $document->image->regenerateMissing(['thumb', 'large']);
-    $scope = UploadLedger::scope(DB::connection());
-    expect($journal->records[$scope])->toHaveCount(1);
-    $journal->failAcknowledgment = false;
+    $abandoned = array_values(array_diff(regenerationFiles(), [$original['original']['path']]));
     expect(Artisan::call('filoquent:gc', ['--apply' => true]))->toBe(0)
-        ->and($journal->records[$scope])->toBeEmpty()
-        ->and($assets->get('thumb')?->exists())->toBeTrue()
-        ->and($assets->get('large')?->exists())->toBeTrue()
-        ->and(DB::table('filoquent_uploads')->count())->toBe(1);
+        ->and(DB::table('filoquent_quarantine')->pluck('path')->all())->toBe($abandoned);
+    Storage::disk('local')->assertExists([$original['original']['path'], ...$abandoned]);
 });
 
 it('runs later backfills from a retained source and honors a fallback source attribute', function (): void {
@@ -223,7 +219,7 @@ it('runs later backfills from a retained source and honors a fallback source att
     expect(Storage::disk('local')->get($large->path))->toBe('retained reduced bytes')
         ->and(Storage::disk('local')->get($document->image->get('original')->path))->toBe('original bytes');
     $document->delete();
-    expect(Storage::disk('local')->allFiles())->toBeEmpty();
+    Storage::disk('local')->assertExists([$thumb->path, $large->path]);
 });
 
 it('rejects a stale database owner and a borrowed manifest before processing', function (bool $borrowed): void {
@@ -239,11 +235,11 @@ it('rejects a stale database owner and a borrowed manifest before processing', f
         $other->setAttribute('image', __FILE__);
         $other->save();
     }
-    $files = Storage::disk('local')->allFiles();
+    $files = regenerationFiles();
     $calls = resolve(RegenerationMiddleware::class)->calls;
     expect(fn () => $document->image->regenerateMissing(['thumb']))->toThrow(FiloquentException::class)
         ->and(resolve(RegenerationMiddleware::class)->calls)->toBe($calls)
-        ->and(Storage::disk('local')->allFiles())->toBe($files);
+        ->and(regenerationFiles())->toBe($files);
 })->with([false, true]);
 
 it('preserves the original after a cancelled save without running middleware', function (): void {
@@ -254,52 +250,21 @@ it('preserves the original after a cancelled save without running middleware', f
         ->and($document->image->toArray())->toBe($original)
         ->and($document->isDirty())->toBeFalse()
         ->and(resolve(RegenerationMiddleware::class)->calls)->toBe(0)
-        ->and(Storage::disk('local')->allFiles())->toHaveCount(1);
+        ->and(regenerationFiles())->toHaveCount(1);
 });
 
-it('keeps an outer rollback recoverable without retiring original files', function (): void {
+it('discovers variants left by an outer rollback while retaining the original', function (): void {
     $document = regenerationDocument();
-    config(['filoquent.redis.database' => 2]);
-    $journal = new InMemoryUploadJournal;
-    app()->instance(RedisUploadJournal::class, $journal);
     $original = $document->image->toArray();
     DB::beginTransaction();
-    $document->image->regenerateMissing(['thumb']);
+    $thumb = $document->image->regenerateMissing(['thumb'])->get('thumb');
     DB::rollBack();
     $document->refresh();
-    expect($document->image->toArray())->toBe($original);
-    expect(Artisan::call('filoquent:gc', ['--apply' => true]))->toBe(0);
-    $this->travel(24)->hours();
-    expect(Artisan::call('filoquent:gc', ['--apply' => true]))->toBe(0)
-        ->and(Storage::disk('local')->allFiles())->toBe([$original['original']['path']]);
-});
 
-it('aborts before new bytes when journal registration fails', function (): void {
-    $document = regenerationDocument();
-    config(['filoquent.redis.database' => 2]);
-    $journal = new InMemoryUploadJournal;
-    $journal->failRegistration = true;
-    app()->instance(RedisUploadJournal::class, $journal);
-    $original = $document->image->toArray();
-    expect(fn () => $document->image->regenerateMissing(['thumb']))->toThrow(FiloquentException::class)
-        ->and($document->fresh()?->image->toArray())->toBe($original)
-        ->and(DB::table('filoquent_uploads')->count())->toBe(1)
-        ->and(Storage::disk('local')->allFiles())->toHaveCount(1);
-});
-
-it('acknowledges an original upload intent even after its manifest has gained variants', function (): void {
-    config(['filoquent.redis.database' => 2]);
-    $journal = new InMemoryUploadJournal;
-    $journal->failAcknowledgment = true;
-    app()->instance(RedisUploadJournal::class, $journal);
-    $document = regenerationDocument();
-    $document->image->regenerateMissing(['thumb']);
-    $scope = UploadLedger::scope(DB::connection());
-    expect($journal->records[$scope])->toHaveCount(2);
-    $journal->failAcknowledgment = false;
-    expect(Artisan::call('filoquent:gc', ['--apply' => true]))->toBe(0)
-        ->and($journal->records[$scope])->toBeEmpty()
-        ->and(Storage::disk('local')->allFiles())->toHaveCount(2);
+    expect($document->image->toArray())->toBe($original)
+        ->and(Artisan::call('filoquent:gc', ['--apply' => true]))->toBe(0)
+        ->and(DB::table('filoquent_quarantine')->pluck('path')->all())->toBe([$thumb?->path]);
+    Storage::disk('local')->assertExists([$original['original']['path'], $thumb?->path]);
 });
 
 it('removes only new files when a backfill storage write fails', function (): void {
@@ -318,7 +283,7 @@ it('removes only new files when a backfill storage write fails', function (): vo
     Storage::set('local', $failing);
     expect(fn () => $document->image->regenerateMissing(['thumb']))->toThrow(FiloquentException::class)
         ->and($document->fresh()?->image->toArray())->toBe($original)
-        ->and($disk->allFiles())->toBe([$original['original']['path']]);
+        ->and(regenerationFiles())->toBe([$original['original']['path']]);
 });
 
 it('serializes standalone assets as detached metadata without implicit generation', function (): void {
@@ -347,7 +312,9 @@ it('copies an existing asset source without transferring its ownership', functio
     expect($copied->path)->not->toBe($original->path)
         ->and(Storage::disk('local')->get($copied->path))->toBe('original bytes');
     $copy->delete();
-    expect($original->exists())->toBeTrue()->and($copied->exists())->toBeFalse();
+    expect($original->exists())->toBeTrue()->and($copied->exists())->toBeTrue();
+    expect(Artisan::call('filoquent:gc', ['--apply' => true]))->toBe(0)
+        ->and(DB::table('filoquent_quarantine')->pluck('path')->all())->toBe([$copied->path]);
 });
 
 it('keeps added variants visible to the read only health audit', function (): void {
@@ -356,7 +323,7 @@ it('keeps added variants visible to the read only health audit', function (): vo
     $before = $document->fresh()?->image->toArray();
     expect(Artisan::call('filoquent:health'))->toBe(0)
         ->and($document->fresh()?->image->toArray())->toBe($before)
-        ->and(Storage::disk('local')->allFiles())->toHaveCount(3);
+        ->and(regenerationFiles())->toHaveCount(3);
 });
 
 it('regenerates hyphenated keys and leaves recorded hyphenated keys unchanged', function (): void {
@@ -368,95 +335,61 @@ it('regenerates hyphenated keys and leaves recorded hyphenated keys unchanged', 
     expect($thumb?->exists())->toBeTrue()
         ->and($assets->__get('large-thumb'))->toBe($thumb)
         ->and($document->image->regenerateMissing(['large-thumb'])->toArray())->toBe($assets->toArray())
-        ->and(Storage::disk('local')->allFiles())->toHaveCount(2);
+        ->and(regenerationFiles())->toHaveCount(2);
 });
 
-it('acknowledges committed additions after an explicit owner table remap', function (): void {
+it('keeps original and variant files when an owner table is unavailable', function (): void {
     $document = regenerationDocument();
-    config(['filoquent.redis.database' => 2]);
-    $journal = new InMemoryUploadJournal;
-    $journal->failAcknowledgment = true;
-    app()->instance(RedisUploadJournal::class, $journal);
-    $assets = $document->image->regenerateMissing(['thumb']);
-    $scope = UploadLedger::scope(DB::connection());
-    Schema::rename('regeneration_documents', 'renamed_regeneration_documents');
-    $tables = new OwnerTables(DB::connection());
-    $tables->block('regeneration_documents');
-    $issue = $tables->findPending('regeneration_documents');
-    $tables->resolveRename('regeneration_documents', 'renamed_regeneration_documents', $issue->issue_id);
-    $journal->failAcknowledgment = false;
-
-    expect(Artisan::call('filoquent:gc', ['--apply' => true]))->toBe(0)
-        ->and($journal->records[$scope])->toBeEmpty()
-        ->and(DB::table('filoquent_uploads')->count())->toBe(1)
-        ->and($assets->get('thumb')?->exists())->toBeTrue()
-        ->and($assets->default()?->exists())->toBeTrue();
-});
-
-it('recovers abandoned additions after explicit owner table removal', function (): void {
-    $document = regenerationDocument();
-    config(['filoquent.redis.database' => 2]);
-    $journal = new InMemoryUploadJournal;
-    app()->instance(RedisUploadJournal::class, $journal);
-    RegenerationDocument::saved(fn () => throw new RuntimeException('observer failed'));
-    expect(fn () => $document->image->regenerateMissing(['thumb']))->toThrow(RuntimeException::class);
-    $scope = UploadLedger::scope(DB::connection());
-    $tables = new OwnerTables(DB::connection());
+    $expected = $document->image->regenerateMissing(['thumb'])->all();
     Schema::drop('regeneration_documents');
-    $tables->block('regeneration_documents');
-    $issue = $tables->findPending('regeneration_documents');
-    $tables->resolveRemoved('regeneration_documents', $issue->issue_id);
 
-    expect(Artisan::call('filoquent:gc', ['--apply' => true]))->toBe(0)
-        ->and($journal->records[$scope])->toBeEmpty()
-        ->and(DB::table('filoquent_uploads')->where('state', 'pending')->count())->toBe(2);
-    $this->travel(24)->hours();
-    expect(Artisan::call('filoquent:gc', ['--apply' => true]))->toBe(0)
-        ->and(DB::table('filoquent_uploads')->count())->toBe(0)
-        ->and(Storage::disk('local')->allFiles())->toBeEmpty();
+    expect(Artisan::call('filoquent:gc', ['--apply' => true]))->toBe(1)
+        ->and(DB::table('filoquent_quarantine')->count())->toBe(0);
+    Storage::disk('local')->assertExists(array_map(static fn (Asset $asset): string => $asset->path, $expected));
 });
 
-it('rejects a manifest borrowed from another field on the same owner', function (bool $redis): void {
+it('rejects a manifest borrowed from another field on the same owner', function (): void {
     $document = regenerationDocument();
     $original = $document->image->toArray();
-    $receipt = DB::table('filoquent_uploads')->value('manifest');
+    $manifest = $document->getRawOriginal('image');
     Schema::table('regeneration_documents', function (Blueprint $table): void {
         $table->filoquent('second_image')->nullable();
     });
-    DB::table('regeneration_documents')->where('id', $document->getKey())->update(['second_image' => $document->getRawOriginal('image')]);
+    DB::table('regeneration_documents')->where('id', $document->getKey())->update(['second_image' => $manifest]);
     $document->refresh();
     $document->mergeCasts(['second_image' => AsFile::using(middleware: RegenerationMiddleware::class)]);
-
-    if ($redis) {
-        config(['filoquent.redis.database' => 2]);
-        app()->instance(RedisUploadJournal::class, new InMemoryUploadJournal);
-    }
 
     expect(fn () => $document->getAttribute('second_image')->regenerateMissing(['thumb']))->toThrow(FiloquentException::class)
         ->and(resolve(RegenerationMiddleware::class)->calls)->toBe(0)
         ->and($document->fresh()?->image->toArray())->toBe($original)
-        ->and(DB::table('filoquent_uploads')->value('manifest'))->toBe($receipt)
-        ->and(Storage::disk('local')->allFiles())->toHaveCount(1);
-})->with([false, true]);
+        ->and(json_decode($document->fresh()?->getRawOriginal('second_image'), true, flags: JSON_THROW_ON_ERROR))
+        ->toEqual(json_decode($manifest, true, flags: JSON_THROW_ON_ERROR))
+        ->and(regenerationFiles())->toHaveCount(1);
+});
 
-it('regenerates after a file column rename without rewriting receipt provenance', function (bool $redis): void {
+it('regenerates in the original upload directory after an authorized column rename', function (): void {
     $document = regenerationDocument();
     $original = $document->image->default();
     Schema::table('regeneration_documents', function (Blueprint $table): void {
-        $table->renameColumn('image', 'renamed_image');
+        $table->renameFiloquentColumn('image', 'renamed_image');
     });
-    $document->refresh();
-    $document->mergeCasts(['renamed_image' => AsFile::using(middleware: RegenerationMiddleware::class)]);
+    config([
+        'filoquent.maintenance.models' => [RenamedRegenerationDocument::class],
+        'filoquent.maintenance.aliases' => [Filoquent::ownerAlias(RegenerationDocument::class, 'image', RenamedRegenerationDocument::class, 'renamed_image')],
+    ]);
+    $renamed = RenamedRegenerationDocument::query()->whereKey($document->getKey())->firstOrFail();
+    $assets = $renamed->getAttribute('renamed_image')->regenerateMissing(['thumb']);
 
-    if ($redis) {
-        config(['filoquent.redis.database' => 2]);
-        app()->instance(RedisUploadJournal::class, new InMemoryUploadJournal);
-    }
-
-    $assets = $document->getAttribute('renamed_image')->regenerateMissing(['thumb']);
     expect($assets->get('thumb')?->exists())->toBeTrue()
+        ->and($assets->get('thumb')?->path)->toStartWith(dirname($original->path).'/variants/')
         ->and($assets->default()?->path)->toBe($original->path)
-        ->and(DB::table('filoquent_uploads')->value('attribute'))->toBe('image')
         ->and(Artisan::call('filoquent:gc', ['--apply' => true]))->toBe(0)
-        ->and(Storage::disk('local')->allFiles())->toHaveCount(2);
-})->with([false, true]);
+        ->and(DB::table('filoquent_quarantine')->count())->toBe(0)
+        ->and(regenerationFiles())->toHaveCount(2);
+});
+
+/** @return list<string> */
+function regenerationFiles(): array
+{
+    return array_values(array_filter(Storage::disk('local')->allFiles(), static fn (string $path): bool => basename($path) !== '.filoquent-owned'));
+}

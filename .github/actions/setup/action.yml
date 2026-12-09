@@ -8,7 +8,7 @@ inputs:
     description: Composer dependency preference
     required: true
   extensions:
-    description: PHP database and cache extensions for the job
+    description: PHP database extensions for the job
     default: pdo_sqlite
 runs:
   using: composite

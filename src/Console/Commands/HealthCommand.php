@@ -4,137 +4,156 @@ declare(strict_types=1);
 
 namespace ArtisanToolbox\Filoquent\Console\Commands;
 
-use ArtisanToolbox\Filoquent\Support\CommandRun;
-use ArtisanToolbox\Filoquent\Support\HealthInspector;
+use ArtisanToolbox\Filoquent\Management\AssetlessInspector;
+use ArtisanToolbox\Filoquent\Management\SummaryMail;
+use ArtisanToolbox\Filoquent\Support\ManagedScope;
+use ArtisanToolbox\Filoquent\Support\ManagedScopes;
 use Illuminate\Console\Attributes\Description;
 use Illuminate\Console\Attributes\Signature;
 use Illuminate\Console\Command;
-use Illuminate\Support\Facades\DB;
-use Laravel\Prompts\Progress;
-use Symfony\Component\Console\Output\OutputInterface;
-use Symfony\Component\Console\Output\StreamOutput;
+use Illuminate\Support\Facades\Log;
 use Throwable;
 
-use function Laravel\Prompts\intro;
-use function Laravel\Prompts\outro;
-use function Laravel\Prompts\table;
-
-#[Description('Check files referenced by committed upload owners without changing models, receipts, or storage')]
+#[Description('Check whether files referenced by discovered Eloquent owners exist')]
 #[Signature('filoquent:health
-                            {--connection= : Database connection containing the upload ledger and owners}
-                            {--limit= : Maximum uploads to examine, between 1 and 10000; omitted checks the full starting range}
-                            {--after= : Start after this upload UUIDv7}')]
+    {--apply : Record and clear assetless findings}
+    {--issues : Check existing findings instead of scanning owner rows}
+    {--notify : Send a summary to the configured recipients after applying}
+    {--scope= : Restrict the scan to this discovered route revision}
+    {--connection= : Restrict the scan to this writer connection}
+    {--limit= : Maximum owner rows or findings per route}
+    {--after= : Resume after this cursor for the selected route}
+    {--through= : Keep this upper bound when resuming the selected route}')]
 final class HealthCommand extends Command
 {
-    public function handle(): int
+    public function handle(ManagedScopes $scopes, AssetlessInspector $inspector, SummaryMail $mail): int
     {
-        return CommandRun::execute($this, $this->input, function (CommandRun $run): int {
-            $value = $this->option('limit');
-            $limit = $value === null ? null : filter_var($value, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1, 'max_range' => 10000]]);
-            $after = $this->option('after');
+        $limitOption = $this->option('limit');
+        $limit = $limitOption === null ? null : filter_var($limitOption, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1, 'max_range' => 10000]]);
+        $scope = $this->option('scope');
+        $connection = $this->option('connection');
+        $after = $this->option('after');
+        $through = $this->option('through');
+        $apply = (bool) $this->option('apply');
+        $issues = (bool) $this->option('issues');
+        $notify = (bool) $this->option('notify');
 
-            if ($limit === false || ($after !== null && ! CommandRun::isCanonicalUploadId($after))) {
-                $this->error('Supply a limit from 1 to 10000 and a canonical lowercase UUIDv7 cursor.');
-                $run->issue('invalid_options');
+        if ($limit === false || ($notify && ! $apply) || ! $this->validOptions($scope, $connection, $after, $through, $issues)) {
+            $this->error('Supply a valid route and writer connection, use a limit from 1 to 10000, and select --apply with --notify.');
 
-                return self::INVALID;
-            }
+            return self::INVALID;
+        }
 
-            try {
-                $connection = DB::connection($this->option('connection'));
-                $run->connection = $connection->getName();
+        try {
+            Log::info('Filoquent asset health check started.', ['apply' => $apply, 'issues_only' => $issues]);
+        } catch (Throwable) {
+            $this->error('Could not log the asset health check start. No maintenance work ran.');
 
-                if ($connection->transactionLevel() !== 0) {
-                    $this->error('Health checks must run outside a database transaction.');
-                    $run->issue('outer_transaction');
+            return self::FAILURE;
+        }
 
-                    return self::FAILURE;
+        $counts = ['owners' => 0, 'checked' => 0, 'missing' => 0, 'acknowledged' => 0, 'restored' => 0, 'errors' => 0];
+        $matched = false;
+        $seen = [];
+
+        try {
+            foreach ($scopes->all() as $route) {
+                if (($scope !== null && $scope !== $route->revision)
+                    || ($connection !== null && $connection !== $route->connection->getName())) {
+                    continue;
                 }
 
-                /** @var Progress<int>|null $progress */
-                $progress = null;
-                $interactive = $this->interactiveProgress();
+                $identity = $issues ? $route->revision : implode("\0", [$route->connection->getName(), $route->table, $route->column]);
 
-                if ($interactive) {
-                    intro('Filoquent file health');
+                if (isset($seen[$identity])) {
+                    continue;
                 }
-                $previous = [];
-                $async = null;
 
-                if (function_exists('pcntl_signal') && function_exists('pcntl_async_signals') && function_exists('pcntl_signal_get_handler')) {
-                    $async = pcntl_async_signals(true);
-                    foreach ([SIGINT, SIGTERM] as $signal) {
-                        $previous[$signal] = pcntl_signal_get_handler($signal);
-                        pcntl_signal($signal, function () use ($run): void {
-                            $run->interrupted = true;
-                        });
-                    }
-                }
+                $seen[$identity] = true;
+                $matched = true;
 
                 try {
-                    $exit = (new HealthInspector($connection))->scan($limit, $after, $run, function (string $event, int $size) use (&$progress, $interactive, $run): void {
-                        if ($event === 'start' && $interactive) {
-                            $progress = new Progress('Checking this batch of '.$size.' uploads', $size, 'Examined '.$run->counts['uploads_examined'].' uploads so far.');
-                            $progress->render();
-                        } elseif ($event === 'advance') {
-                            $progress?->hint('Examined '.$run->counts['uploads_examined'].' uploads so far.')->advance();
-                        } elseif ($event === 'finish') {
-                            $progress?->finish();
-                            $progress = null;
-
-                            if (! $interactive) {
-                                $this->line('Examined '.$run->counts['uploads_examined'].' uploads so far.');
-                            }
-                        }
-                    });
-                } finally {
-                    foreach ($previous as $signal => $handler) {
-                        pcntl_signal($signal, $handler);
-                    }
-
-                    if ($async !== null) {
-                        pcntl_async_signals($async);
-                    }
-                    $progress?->finish();
+                    $this->inspect($inspector, $route, $after, $through, $limit, $apply, $issues, $counts);
+                } catch (Throwable) {
+                    $counts['errors']++;
+                    $this->error('Route '.$route->revision.' could not be checked.');
                 }
-
-                $counts = $run->counts;
-
-                if ($interactive) {
-                    $rows = [];
-                    foreach ($counts as $counter => $count) {
-                        $rows[] = [ucfirst(str_replace('_', ' ', $counter)), (string) $count];
-                    }
-                    table(['Counter', 'Total'], $rows);
-                    outro($run->interrupted ? 'Health check interrupted.' : 'Health check finished.');
-                } else {
-                    $this->info('Uploads examined '.$counts['uploads_examined'].'; files checked '.$counts['files_checked'].'; present '.$counts['files_present'].'; missing '.$counts['files_missing'].'; inconclusive files '.$counts['files_inconclusive'].'; skipped uploads '.$counts['uploads_skipped'].'; inconclusive uploads '.$counts['uploads_inconclusive'].'.');
-                }
-                $this->line('Coverage '.($run->partial ? 'partial' : 'full starting range').'; range '.($run->rangeExhausted ? 'exhausted' : 'not exhausted').'; cursor '.($run->cursor ?? 'none').'; upper bound '.($run->upperBound ?? 'none').'.');
-
-                if ($run->interrupted) {
-                    $this->error('Health check interrupted. Resume after the reported cursor or run a fresh full check.');
-                }
-
-                return $exit;
-            } catch (Throwable) {
-                $run->completed = false;
-                $run->partial = true;
-                $run->issue('health_failed');
-                $this->error('Health check could not finish. Check the database connection and upload ledger.');
-
-                return self::FAILURE;
             }
-        });
+
+            if (! $matched && ($scope !== null || $connection !== null)) {
+                $this->error('The selected route or writer connection has no discovered file attributes.');
+                $counts['errors']++;
+            }
+
+            if ($notify) {
+                $mail->send($counts);
+            }
+        } catch (Throwable) {
+            $counts['errors']++;
+            $this->error('The asset health check could not finish.');
+        }
+
+        $this->line('Checked '.$counts['checked'].' file references. Missing '.$counts['missing']
+            .'. Acknowledged '.$counts['acknowledged'].'. Restored or unlinked '.$counts['restored'].'. Inconclusive '.$counts['errors'].'.');
+
+        try {
+            if ($counts['missing'] + $counts['errors'] > 0) {
+                Log::warning('Filoquent asset health check found missing files or inconclusive results.', $counts);
+            } else {
+                Log::info('Filoquent asset health check completed.', $counts);
+            }
+        } catch (Throwable) {
+            $this->error('Could not log the asset health check result.');
+
+            return self::FAILURE;
+        }
+
+        return $counts['missing'] + $counts['errors'] > 0 ? self::FAILURE : self::SUCCESS;
     }
 
-    private function interactiveProgress(): bool
+    /**
+     * @phpstan-assert-if-true =string|null $after
+     * @phpstan-assert-if-true =string|null $through
+     */
+    private function validOptions(mixed $scope, mixed $connection, mixed $after, mixed $through, bool $issues): bool
     {
-        $output = $this->output->getOutput();
+        if (($scope !== null && (! is_string($scope) || ! preg_match('/\A[0-9a-f]{64}\z/', $scope)))
+            || ($connection !== null && (! is_string($connection) || $connection === '' || str_ends_with($connection, '::read')))) {
+            return false;
+        }
 
-        return $this->input->isInteractive() && $output->getVerbosity() === OutputInterface::VERBOSITY_NORMAL
-            && $output->isDecorated() && $output instanceof StreamOutput
-            && defined('STDIN') && stream_isatty(STDIN) && stream_isatty($output->getStream())
-            && ! windows_os();
+        foreach ([$after, $through] as $cursor) {
+            if ($cursor !== null && ($scope === null || ! is_string($cursor) || $cursor === '' || strlen($cursor) > 4096
+                || ($issues && ! preg_match('/\A[0-9a-f]{64}\z/', $cursor)))) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /** @param array{owners: int, checked: int, missing: int, acknowledged: int, restored: int, errors: int} $counts */
+    private function inspect(AssetlessInspector $inspector, ManagedScope $scope, ?string $after, ?string $through, ?int $limit, bool $apply, bool $issues, array &$counts): void
+    {
+        $remaining = $limit;
+        do {
+            $size = $remaining === null ? 250 : min($remaining, 250);
+            $page = $issues ? $inspector->revisit($scope, $after, $through, $size, $apply) : $inspector->scan($scope, $after, $through, $size, $apply);
+            foreach ($page['counts'] as $key => $count) {
+                $counts[$key] += $count;
+            }
+
+            $after = $page['cursor'];
+            $through = $page['through'];
+
+            if ($remaining !== null) {
+                $remaining -= $size;
+            }
+        } while (! $page['complete'] && $remaining !== 0);
+
+        if (! $page['complete']) {
+            $position = json_encode(['route' => $scope->revision, 'after' => $after, 'through' => $through], JSON_THROW_ON_ERROR | JSON_HEX_TAG);
+            $this->line('Resume the partial scan at '.$position);
+        }
     }
 }

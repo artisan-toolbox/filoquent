@@ -11,10 +11,8 @@ use ArtisanToolbox\Filoquent\Exceptions\FiloquentException;
 use ArtisanToolbox\Filoquent\PendingAsset;
 use ArtisanToolbox\Filoquent\Support\FileAttributes;
 use ArtisanToolbox\Filoquent\Support\OperationCancelled;
-use ArtisanToolbox\Filoquent\Support\OwnerTables;
 use ArtisanToolbox\Filoquent\Support\PendingUpload;
 use ArtisanToolbox\Filoquent\Support\Persistence;
-use ArtisanToolbox\Filoquent\Support\UploadLedger;
 use Closure;
 use Illuminate\Database\Connection;
 use Illuminate\Database\DatabaseTransactionRecord;
@@ -69,7 +67,7 @@ trait HasFiloquent
         $this->assertFiloquentIdle();
 
         try {
-            return $this->runFiloquentOperation($this->deleteFiloquentModel(...));
+            return $this->runFiloquentOperation(fn (): ?bool => parent::delete());
         } catch (Throwable $exception) {
             if (property_exists($this, 'forceDeleting') && in_array(SoftDeletes::class, class_uses_recursive($this), true)) {
                 $this->forceDeleting = false;
@@ -77,34 +75,6 @@ trait HasFiloquent
 
             throw $exception;
         }
-    }
-
-    private function deleteFiloquentModel(Persistence $operation): ?bool
-    {
-        $operation->deletingColumns = Persistence::columns($this);
-        $query = Persistence::row($this);
-        $deleted = parent::delete();
-
-        if ($deleted && ! $this->exists && $operation->deletingRow !== null) {
-            throw_if($query->exists(), FiloquentException::class, 'The model still exists after a permanent delete.');
-            foreach ($operation->deletingColumns as $column) {
-                $operation->retire($this, $operation->deletingRow->{$column});
-            }
-        }
-
-        return $deleted;
-    }
-
-    protected function getKeyForSaveQuery(): mixed
-    {
-        $operation = $this->filoquentOperation;
-
-        if ($operation !== null && $operation->deletingColumns !== [] && $this->exists) {
-            // A deleting listener may have replaced a file through another model instance.
-            $operation->deletingRow = Persistence::row($this)->lockForUpdate()->first($operation->deletingColumns);
-        }
-
-        return parent::getKeyForSaveQuery();
     }
 
     /** @param list<string>|null $except */
@@ -215,8 +185,7 @@ trait HasFiloquent
         $this->filoquentOperation = $operation = new Persistence;
         $restore = true;
 
-        $persist = function () use ($action, $operation, $connection, &$restore): ?bool {
-            (new OwnerTables($connection))->guard($this->getTable());
+        $persist = function () use ($action, $operation, &$restore): ?bool {
             $result = $action($operation);
             throw_if($result === false, OperationCancelled::class);
             $restore = false;
@@ -241,12 +210,6 @@ trait HasFiloquent
             throw $exception;
         } finally {
             $this->filoquentOperation = null;
-        }
-
-        if ($result && $connection->transactionLevel() === 0) {
-            foreach ($operation->retired as $id) {
-                UploadLedger::drain($connection, $id);
-            }
         }
 
         return $result;

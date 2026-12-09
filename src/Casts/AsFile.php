@@ -9,6 +9,7 @@ use ArtisanToolbox\Filoquent\Concerns\HasFiloquent;
 use ArtisanToolbox\Filoquent\Enums\FileNaming;
 use ArtisanToolbox\Filoquent\Exceptions\FiloquentException;
 use ArtisanToolbox\Filoquent\Support\AssetContext;
+use ArtisanToolbox\Filoquent\Support\ManagedManifest;
 use ArtisanToolbox\Filoquent\Support\PendingUpload;
 use ArtisanToolbox\Filoquent\Upload;
 use Illuminate\Contracts\Database\Eloquent\CastsAttributes;
@@ -111,6 +112,6 @@ final class AsFile implements CastsAttributes, SerializesCastableAttributes
 
         throw_if(! is_array($manifest) || $manifest === [], FiloquentException::class, 'A stored Filoquent manifest must be a nonempty object.');
 
-        return Assets::fromArray($manifest);
+        return ($manifest['format'] ?? null) === 2 ? ManagedManifest::decode($manifest) : Assets::fromArray($manifest);
     }
 }

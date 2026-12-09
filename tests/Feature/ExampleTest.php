@@ -32,7 +32,7 @@ it('preserves application configuration overrides', function () {
     expect(config('filoquent.base_path'))->toBe('application-assets');
 });
 
-it('publishes the complete schema as one migration', function (): void {
+it('publishes both maintenance table and dashboard index migrations', function (): void {
     $directory = sys_get_temp_dir().'/filoquent-migrations-'.bin2hex(random_bytes(8));
     mkdir($directory);
     app()->useDatabasePath($directory);
@@ -41,8 +41,9 @@ it('publishes the complete schema as one migration', function (): void {
     try {
         expect(Artisan::call('vendor:publish', ['--tag' => 'filoquent-migrations']))->toBe(0);
         $migrations = File::files($directory.'/migrations');
-        expect($migrations)->toHaveCount(1)
-            ->and($migrations[0]->getFilename())->toBe('2026_11_12_000000_create_filoquent_tables.php');
+        expect($migrations)->toHaveCount(2)
+            ->and($migrations[0]->getFilename())->toBe('2026_12_09_000000_create_filoquent_maintenance_tables.php')
+            ->and($migrations[1]->getFilename())->toBe('2026_12_09_000001_index_filoquent_dashboard_findings.php');
     } finally {
         File::deleteDirectory($directory);
     }
@@ -59,7 +60,7 @@ it('publishes the optional configuration without replacing application settings'
         expect(require $directory.'/filoquent.php')->toBe([
             'filesystem' => null,
             'base_path' => 'assets',
-            'redis' => ['database' => null, 'connection' => 'default'],
+            'maintenance' => ['model_paths' => [], 'models' => [], 'aliases' => [], 'revision' => null, 'signing_key' => null, 'recipients' => [], 'queue' => 'filoquent', 'allow_unversioned_s3_deletion' => false],
         ]);
         file_put_contents($directory.'/filoquent.php', "<?php return ['base_path' => 'application-assets'];");
 

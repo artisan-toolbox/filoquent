@@ -6,6 +6,7 @@ use ArtisanToolbox\Filoquent\Assets;
 use ArtisanToolbox\Filoquent\Casts\AsFile;
 use ArtisanToolbox\Filoquent\Concerns\HasFiloquent;
 use ArtisanToolbox\Filoquent\Exceptions\FiloquentException;
+use ArtisanToolbox\Filoquent\Filoquent;
 use Illuminate\Database\Eloquent\Attributes\Table;
 use Illuminate\Database\Eloquent\Attributes\Unguarded;
 use Illuminate\Database\Eloquent\Model;
@@ -46,7 +47,11 @@ class RenamedFieldDocument extends BoundaryDocument
 
 beforeEach(function (): void {
     Storage::fake('local');
-    config(['filoquent.filesystem' => 'local']);
+    config([
+        'filoquent.filesystem' => 'local',
+        'filoquent.maintenance.models' => [BoundaryDocument::class],
+        'filoquent.maintenance.signing_key' => 'boundary-fixture-key-only',
+    ]);
     Artisan::call('migrate');
     Schema::create('boundary_documents', function (Blueprint $table): void {
         $table->id();
@@ -82,20 +87,25 @@ it('preserves files when an enclosing transaction rolls back a forceDeleted obse
         ->and($asset?->exists())->toBeTrue();
 });
 
-it('reads and deletes a renamed model upload without its original class hash or current root', function (): void {
+it('reads a renamed model upload and discovers the orphan through its historical route', function (): void {
     $document = BoundaryDocument::query()->create(['avatar' => __FILE__]);
     $asset = $document->avatar?->default();
     expect($asset?->path)->toStartWith('assets/'.hash('sha1', BoundaryDocument::class.'::avatar').'/');
-    config(['filoquent.base_path' => 'future-assets']);
+    config([
+        'filoquent.base_path' => 'future-assets',
+        'filoquent.maintenance.models' => [RenamedBoundaryDocument::class],
+        'filoquent.maintenance.aliases' => [Filoquent::ownerAlias(BoundaryDocument::class, 'avatar', RenamedBoundaryDocument::class, 'avatar', basePath: 'assets')],
+    ]);
 
     $renamed = RenamedBoundaryDocument::query()->whereKey($document->getKey())->firstOrFail();
     expect($renamed->avatar?->default()?->path)->toBe($asset?->path);
     $renamed->forceDelete();
-    expect($asset?->exists())->toBeFalse()
-        ->and(DB::table('filoquent_uploads')->count())->toBe(0);
+    expect(Artisan::call('filoquent:gc', ['--apply' => true]))->toBe(0)
+        ->and(DB::table('filoquent_quarantine')->value('path'))->toBe($asset?->path)
+        ->and($asset?->exists())->toBeTrue();
 });
 
-it('uses the renamed class hash only for its next upload while retiring the previous generation', function (): void {
+it('uses the renamed class hash only for the next upload and keeps the previous path readable', function (): void {
     $document = BoundaryDocument::query()->create(['avatar' => __FILE__]);
     $old = $document->avatar?->default();
     $renamed = RenamedBoundaryDocument::query()->whereKey($document->getKey())->firstOrFail();
@@ -103,15 +113,19 @@ it('uses the renamed class hash only for its next upload while retiring the prev
     $renamed->save();
 
     expect($renamed->avatar?->default()?->path)->toStartWith('assets/'.hash('sha1', RenamedBoundaryDocument::class.'::avatar').'/')
-        ->and($old?->exists())->toBeFalse();
+        ->and($old?->exists())->toBeTrue();
 });
 
-it('reads replaces and deletes existing files after the field and model are renamed', function (): void {
+it('reads replaces and discovers orphans after the field and model are renamed', function (): void {
     $document = BoundaryDocument::query()->create(['avatar' => __FILE__]);
     $old = $document->avatar?->default();
     Schema::table('boundary_documents', function (Blueprint $table): void {
-        $table->renameColumn('avatar', 'profile_photo');
+        $table->renameFiloquentColumn('avatar', 'profile_photo');
     });
+    config([
+        'filoquent.maintenance.models' => [RenamedFieldDocument::class],
+        'filoquent.maintenance.aliases' => [Filoquent::ownerAlias(BoundaryDocument::class, 'avatar', RenamedFieldDocument::class, 'profile_photo')],
+    ]);
 
     $renamed = RenamedFieldDocument::query()->whereKey($document->getKey())->firstOrFail();
     expect($renamed->profile_photo?->default()?->path)->toBe($old?->path)
@@ -121,8 +135,9 @@ it('reads replaces and deletes existing files after the field and model are rena
     $renamed->save();
     $current = $renamed->profile_photo?->default();
     expect($current?->path)->toStartWith('assets/'.hash('sha1', RenamedFieldDocument::class.'::profile_photo').'/')
-        ->and($old?->exists())->toBeFalse();
+        ->and($old?->exists())->toBeTrue();
     $renamed->forceDelete();
-    expect($current?->exists())->toBeFalse()
-        ->and(DB::table('filoquent_uploads')->count())->toBe(0);
+    expect($current?->exists())->toBeTrue()
+        ->and(Artisan::call('filoquent:gc', ['--apply' => true]))->toBe(0)
+        ->and(DB::table('filoquent_quarantine')->pluck('path')->all())->toEqualCanonicalizing([$old?->path, $current?->path]);
 });

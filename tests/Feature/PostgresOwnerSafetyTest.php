@@ -3,13 +3,10 @@
 declare(strict_types=1);
 
 use ArtisanToolbox\Filoquent\Exceptions\FiloquentException;
-use ArtisanToolbox\Filoquent\Support\OwnerTables;
-use ArtisanToolbox\Filoquent\Tests\Fixtures\JournalDocument;
-use Illuminate\Database\Schema\Blueprint;
-use Illuminate\Support\Facades\Artisan;
+use ArtisanToolbox\Filoquent\Support\ManagedScopes;
+use ArtisanToolbox\Filoquent\Support\PhysicalOwner;
+use ArtisanToolbox\Filoquent\Tests\Fixtures\GcDocument;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Schema;
-use Illuminate\Support\Facades\Storage;
 
 pest()->group('pgsql');
 
@@ -17,126 +14,40 @@ beforeEach(function (): void {
     if (DB::getDriverName() !== 'pgsql') {
         $this->markTestSkipped('Requires the PostgreSQL database lane.');
     }
-    config(['filoquent.filesystem' => 'local', 'filoquent.redis.database' => null]);
-    Storage::fake('local');
-    Artisan::call('migrate');
 });
 
-function postgresDocumentTable(string $table): void
-{
-    Schema::create($table, function (Blueprint $blueprint): void {
-        $blueprint->id();
-        $blueprint->filoquent('attachment')->nullable();
-    });
-}
+it('follows the effective PostgreSQL writer search path for each new owner route', function (): void {
+    $writer = DB::connection();
+    $routes = new PhysicalOwner($writer);
+    $writer->statement('CREATE SCHEMA tenant_a');
+    $writer->statement('CREATE SCHEMA tenant_b');
+    $writer->statement('CREATE TABLE tenant_a.documents (id bigint PRIMARY KEY)');
+    $writer->statement('CREATE TABLE tenant_b.documents (id bigint PRIMARY KEY)');
 
-function postgresDocument(string $table): JournalDocument
-{
-    $document = new JournalDocument;
-    $document->setTable($table)->setAttribute('attachment', __FILE__)->save();
-
-    return $document;
-}
-
-it('keeps live files attached to the writer schema when another tenant runs cleanup', function (): void {
-    DB::statement('CREATE SCHEMA tenant_a');
-    DB::statement('CREATE SCHEMA tenant_b');
-
-    try {
-        postgresDocumentTable('tenant_a.journal_documents');
-        postgresDocumentTable('tenant_b.journal_documents');
-        foreach (['tenant_a', 'tenant_b'] as $tenant) {
-            config(['database.connections.'.$tenant => [...DB::connection()->getConfig(), 'search_path' => [$tenant, 'public']]]);
-        }
-        $document = new JournalDocument;
-        $document->setConnection('tenant_a')->setAttribute('attachment', __FILE__)->save();
-        $asset = $document->attachment->default();
-        DB::connection('tenant_a')->statement('SET search_path TO tenant_b, public');
-        expect((new OwnerTables(DB::connection('tenant_a')))->canonical('journal_documents'))->toBe('tenant_b.journal_documents');
-        $options = ['--connection' => 'tenant_b', '--apply' => true];
-        expect(DB::connection('tenant_b')->table('journal_documents')->count())->toBe(0);
-        expect(Artisan::call('filoquent:gc', $options))->toBe(0);
-        $this->travel(25)->hours();
-        expect(Artisan::call('filoquent:gc', $options))->toBe(0)
-            ->and($asset->exists())->toBeTrue()
-            ->and(DB::table('filoquent_uploads')->value('owner_table'))->toBe('tenant_a.journal_documents')
-            ->and(DB::table('filoquent_owner_tables')->pluck('owner_table')->all())->toBe(['tenant_a.journal_documents']);
-    } finally {
-        DB::statement('SET search_path TO public');
-        DB::statement('DROP SCHEMA tenant_a CASCADE');
-        DB::statement('DROP SCHEMA tenant_b CASCADE');
-    }
+    $writer->statement('SET search_path TO tenant_a, tenant_b');
+    expect($routes->canonical('documents'))->toBe('tenant_a.documents');
+    $writer->statement('SET search_path TO tenant_b, tenant_a');
+    expect($routes->canonical('documents'))->toBe('tenant_b.documents')
+        ->and($routes->canonical('tenant_a.documents'))->toBe('tenant_a.documents');
 });
 
-it('coordinates prefixed long and mixed case model names at their exact physical table', function (): void {
-    Schema::dropAllTables();
-    DB::connection()->setTablePrefix('x_');
-    Artisan::call('migrate');
-    $name = 'Case'.str_repeat('a', 57);
-    postgresDocumentTable($name.'first_alias');
-    $asset = postgresDocument($name.'first_alias')->attachment->default();
-    postgresDocument('public.'.$name.'second_alias');
-    $tables = new OwnerTables(DB::connection());
-    expect(Artisan::call('filoquent:gc', ['--apply' => true]))->toBe(0)
-        ->and($tables->exists('public.'.$name.'second_alias'))->toBeTrue()
-        ->and($tables->exists(strtolower($name)))->toBeFalse()
-        ->and(DB::table('filoquent_owner_tables')->pluck('owner_table')->all())->toBe(['public.'.$name]);
-    $tables->block($name.'first_alias');
-    $issue = $tables->findPending('public.'.$name.'second_alias');
-    expect($issue->affected_uploads)->toBe(2)
-        ->and(fn () => $tables->resolveRemoved($name, $issue->issue_id))->toThrow(FiloquentException::class)
-        ->and($tables->resolveRename($name, 'public.'.$name, $issue->issue_id))->toBe(2)
-        ->and($asset->exists())->toBeTrue();
+it('resolves prefixed and truncated mixed-case owner names to the same physical PostgreSQL table', function (): void {
+    $writer = DB::connection();
+    $writer->setTablePrefix('x_');
+    $common = 'Case'.str_repeat('a', 57);
+    $writer->statement('CREATE TABLE "x_'.$common.'first_alias" (id bigint PRIMARY KEY)');
+
+    $routes = new PhysicalOwner($writer);
+    expect($routes->canonical($common.'first_alias'))->toBe('public.'.$common)
+        ->and($routes->canonical('public.'.$common.'second_alias'))->toBe('public.'.$common);
 });
 
-it('refuses removal through a materialized compatibility view and remaps every live file', function (): void {
-    postgresDocumentTable('journal_documents');
-    $asset = postgresDocument('journal_documents')->attachment->default();
-    Schema::rename('journal_documents', 'archived_documents');
-    DB::statement('CREATE MATERIALIZED VIEW journal_documents AS SELECT * FROM archived_documents');
+it('refuses to certify absence when the PostgreSQL owner table has row-level security enabled', function (): void {
+    config(['filoquent.maintenance.models' => [GcDocument::class]]);
+    DB::statement('CREATE TABLE gc_documents (id bigint PRIMARY KEY, attachment json)');
+    DB::statement('ALTER TABLE gc_documents ENABLE ROW LEVEL SECURITY');
 
-    try {
-        expect(Artisan::call('filoquent:gc', ['--apply' => true]))->toBe(1);
-        $options = ['--table' => 'journal_documents', '--apply' => true];
-        expect(Artisan::call('filoquent:resolve-pending', [...$options, '--removed' => true]))->toBe(1)
-            ->and(Artisan::call('filoquent:resolve-pending', [...$options, '--rename-to' => 'journal_documents']))->toBe(1)
-            ->and(DB::table('filoquent_uploads')->value('state'))->toBe('active')
-            ->and(Artisan::call('filoquent:resolve-pending', [...$options, '--rename-to' => 'public.archived_documents']))->toBe(0);
-        $this->travel(25)->hours();
-        expect(Artisan::call('filoquent:gc', ['--apply' => true]))->toBe(0)
-            ->and($asset->exists())->toBeTrue();
-    } finally {
-        DB::statement('DROP MATERIALIZED VIEW journal_documents');
-    }
-});
-
-it('keeps ambiguous owner groups blocked until a qualified destination proves their manifests', function (): void {
-    DB::statement('CREATE SCHEMA legacy_owner');
-
-    try {
-        postgresDocumentTable('legacy_owner.journal_documents');
-        postgresDocumentTable('public.journal_documents');
-        $asset = postgresDocument('legacy_owner.journal_documents')->attachment->default();
-        DB::table('filoquent_uploads')->update(['owner_table' => 'public.journal_documents', 'journal_owner_table' => 'journal_documents']);
-        $tables = new OwnerTables(DB::connection());
-        $tables->block('public.journal_documents');
-        DB::table('filoquent_owner_tables')->where('owner_table', 'public.journal_documents')->update(['requires_qualified_rename' => true]);
-        $issue = $tables->findPending('public.journal_documents');
-        expect($issue)->not->toBeNull()
-            ->and($issue->affected_uploads)->toBe(1)
-            ->and(DB::table('filoquent_uploads')->value('journal_owner_table'))->toBe('journal_documents')
-            ->and(fn () => $tables->resolveRename('public.journal_documents', 'public.journal_documents', $issue->issue_id))->toThrow(FiloquentException::class);
-        Schema::drop('public.journal_documents');
-        DB::statement('SET search_path TO legacy_owner, public');
-        expect(fn () => $tables->resolveRemoved('public.journal_documents', $issue->issue_id))->toThrow(FiloquentException::class)
-            ->and(fn () => $tables->resolveRename('public.journal_documents', 'journal_documents', $issue->issue_id))->toThrow(FiloquentException::class)
-            ->and($tables->resolveRename('public.journal_documents', 'legacy_owner.journal_documents', $issue->issue_id))->toBe(1)
-            ->and(DB::table('filoquent_uploads')->value('owner_table'))->toBe('legacy_owner.journal_documents')
-            ->and(DB::table('filoquent_uploads')->value('journal_owner_table'))->toBe('journal_documents');
-        $this->travel(25)->hours();
-        expect(Artisan::call('filoquent:gc', ['--apply' => true]))->toBe(0)->and($asset->exists())->toBeTrue();
-    } finally {
-        DB::statement('SET search_path TO public');
-        DB::statement('DROP SCHEMA legacy_owner CASCADE');
-    }
+    $scopes = (new ManagedScopes)->all();
+    expect($scopes)->toHaveCount(1)
+        ->and(fn () => $scopes[0]->assertReadable())->toThrow(FiloquentException::class, 'Row-level security');
 });

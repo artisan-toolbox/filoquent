@@ -11,15 +11,14 @@ use ArtisanToolbox\Filoquent\Exceptions\FiloquentException;
 use ArtisanToolbox\Filoquent\Middleware;
 use ArtisanToolbox\Filoquent\PendingAsset;
 use ArtisanToolbox\Filoquent\Upload;
-use Closure;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
+use League\Flysystem\Local\LocalFilesystemAdapter;
 use Throwable;
 
 class FileWriter
 {
-    /** @param Closure(Assets): void|null $beforeWrite */
-    public function store(Upload $upload, string $filesystem, string $directory, FileNaming $naming = FileNaming::Uuid, ?string $name = null, ?string $middleware = null, ?Closure $beforeWrite = null): Assets
+    public function store(Upload $upload, string $filesystem, string $directory, FileNaming $naming = FileNaming::Uuid, ?string $name = null, ?string $middleware = null): Assets
     {
         $pending = $this->prepare($upload, $middleware);
 
@@ -39,16 +38,15 @@ class FileWriter
             $sources[$file->key] = $file;
         }
 
-        return $this->write(new Assets($assets), $sources, $beforeWrite);
+        return $this->write(new Assets($assets), $sources);
     }
 
     /**
      * @internal
      *
      * @param  list<string>  $keys
-     * @param  Closure(Assets): void|null  $beforeWrite
      */
-    public function storeMissing(Assets $existing, array $keys, string $directory, string $middleware, ?string $source = null, ?Closure $beforeWrite = null): ?Assets
+    public function storeMissing(Assets $existing, array $keys, string $directory, string $middleware, ?string $source = null): ?Assets
     {
         $retained = $existing->all();
         $input = $source === null ? ($retained['original'] ?? $existing->default()) : ($retained[$source] ?? null);
@@ -65,7 +63,7 @@ class FileWriter
             $sources[$file->key] = $file;
         }
 
-        return $assets === [] ? null : $this->write(new Assets($assets), $sources, $beforeWrite);
+        return $assets === [] ? null : $this->write(new Assets($assets), $sources);
     }
 
     /** @return non-empty-list<PendingAsset> */
@@ -91,11 +89,8 @@ class FileWriter
         return $pending;
     }
 
-    /**
-     * @param  array<string, PendingAsset>  $sources
-     * @param  Closure(Assets): void|null  $beforeWrite
-     */
-    private function write(Assets $assets, array $sources, ?Closure $beforeWrite): Assets
+    /** @param array<string, PendingAsset> $sources */
+    private function write(Assets $assets, array $sources): Assets
     {
         $paths = [];
 
@@ -112,9 +107,8 @@ class FileWriter
             throw_if(Storage::disk($asset->filesystem)->exists($asset->path), FiloquentException::class, 'Filoquent will not overwrite an existing asset.');
         }
 
-        $beforeWrite?->__invoke($assets);
-
         $created = [];
+        $storage = resolve(ManagedStorage::class);
 
         try {
             foreach ($assets->all() as $key => $asset) {
@@ -124,13 +118,16 @@ class FileWriter
                 throw_unless(is_resource($stream), FiloquentException::class, 'Unable to open an asset for writing.');
 
                 try {
-                    $created[] = $asset;
+                    if (Storage::disk($asset->filesystem)->getAdapter() instanceof LocalFilesystemAdapter) {
+                        $created[] = $asset;
+                    }
 
-                    throw_unless(Storage::disk($asset->filesystem)->put($asset->path, $stream), FiloquentException::class, 'Unable to write an asset to its filesystem.');
+                    throw_unless($storage->put($asset, $stream), FiloquentException::class, 'Unable to write an asset to its filesystem.');
                 } finally {
                     fclose($stream);
                 }
             }
+            $storage->attest($assets);
         } catch (Throwable $exception) {
             foreach (array_reverse($created) as $asset) {
                 try {

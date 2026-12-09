@@ -119,8 +119,6 @@
   "minimum-stability": "stable",
   "prefer-stable": true,
   "suggest": {
-    "illuminate/redis": "Required for the optional Redis upload journal (^13.0).",
-    "ext-redis": "Use the phpredis driver for the optional Redis upload journal.",
-    "predis/predis": "Use the predis driver for the optional Redis upload journal."
+    "league/flysystem-aws-s3-v3": "Required to use Laravel's S3 filesystem and Filoquent's native S3 maintenance pagination (^3.0)."
   }
 }

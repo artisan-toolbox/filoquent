@@ -30,32 +30,14 @@ return [
 
     'base_path' => env('FILOQUENT_BASE_PATH', 'assets'),
 
-    /*
-    |--------------------------------------------------------------------------
-    | Redis upload recovery
-    |--------------------------------------------------------------------------
-    |
-    | Reserve a standalone Redis logical database for upload recovery. Set its
-    | nonnegative number, including zero, to enable the journal. Leave the
-    | database unset or use null to disable it. Redis Cluster is unsupported.
-    |
-    */
-
-    'redis' => [
-        'database' => env('FILOQUENT_REDIS_DB'),
-
-        /*
-        |----------------------------------------------------------------------
-        | Base Redis connection
-        |----------------------------------------------------------------------
-        |
-        | Select an existing connection from your application's database.redis
-        | configuration. Filoquent reuses its server and credentials through a
-        | private connection with the journal database selected above.
-        |
-        */
-
-        'connection' => env('FILOQUENT_REDIS_CONNECTION', 'default'),
+    'maintenance' => [
+        'model_paths' => [],
+        'models' => [],
+        'aliases' => [],
+        'revision' => env('FILOQUENT_MAINTENANCE_REVISION'),
+        'signing_key' => env('FILOQUENT_SIGNING_KEY'),
+        'recipients' => [],
+        'queue' => 'filoquent',
+        'allow_unversioned_s3_deletion' => false,
     ],
-
 ];

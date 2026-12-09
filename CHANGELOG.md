@@ -28,6 +28,14 @@ Use Maintainer’s strict `quality:check` command for PHPStan and Pint in SQLite
 
 ## Unreleased
 
+- Update the responsive management dashboard with readable filenames, expandable storage paths, disk and variant labels, and independent cursor pagination. Add indexed search for exact filenames and paths, with a disk filter that applies to both reports. Run the dashboard index migration on each maintenance connection.
+- Create the maintenance UUID index with new `filoquent()` columns on MySQL, PostgreSQL, and SQLite. `indexFiloquentColumn()` adds the index to existing columns and accepts an already indexed column. Use `dropFiloquentColumn()` to roll back both the index and column.
+- Rewrite the central documentation around the current file cast, executable upload middleware examples, persisted variant regeneration, and maintenance commands. Use Composer metadata for installation and version display.
+- Publish new file bytes before saving the owner JSON. New uploads use UUIDv4 directories. Remove the beta upload ledger, Redis recovery, and the pending resolution command. The new migration creates only quarantine and assetless tables. Existing beta deployments must back up their data and prepare their owner columns and paths before enabling cleanup. See the [upgrade guide](https://atb.dev.br/docs/filoquent/installation) for the sequence.
+- Discover managed model attributes automatically. Add `indexFiloquentColumn()` and `renameFiloquentColumn()` blueprint helpers, version-controlled owner aliases, and commands that generate, verify, and prepare managed owner migrations.
+- Discover orphans in bounded storage pages and verify each candidate on 30 consecutive UTC dates before exact removal. Missing checks restart the streak. Soft-deleted owners retain their files.
+- Record missing referenced assets separately, review and acknowledge occurrences on `/filoquent`, and send opt-in health and prune summaries. Outside the local environment, a declared `viewFiloquent` gate must authorize dashboard access.
+
 - Test PHP 8.5 and 8.6 in CI with the Maintainer 1.14.4 setup action.
 
 - Use Maintainer 1.14.3 for PHP quality checks. Use four Pest processes on Unix and two in native SQL jobs. Run static analysis and type coverage in the SQLite matrix. Keep Pest serial on Windows.
