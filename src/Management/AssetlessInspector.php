@@ -143,9 +143,7 @@ final class AssetlessInspector
             try {
                 $reference = new AssetlessReference($scope, $row->owner, $row->variant, new Asset($row->disk, $row->path));
                 throw_if($reference->id !== $cursor, FiloquentException::class, 'The assetless reference identity is invalid.');
-                $owner = $scope->owners()->where($scope->primaryKey, $reference->owner)->first([$scope->column]);
-                $current = AsFile::decode($owner->{$scope->column} ?? null)?->get($reference->variant);
-                $present = $reference->matches($current) ? $this->exists($reference->asset) : null;
+                $present = $reference->matchesCurrent($scope) ? $this->exists($reference->asset) : null;
                 $counts['checked']++;
 
                 $result = $scope->connection->transaction(fn (): ?string => $this->confirm(
@@ -166,11 +164,9 @@ final class AssetlessInspector
     /** @return 'missing'|'acknowledged'|'restored'|null */
     private function confirm(ManagedScope $scope, AssetlessReference $reference, ?bool $present, bool $known, bool $apply): ?string
     {
-        $owner = $scope->owners()->where($scope->primaryKey, $reference->owner)->lockForUpdate()->first([$scope->column]);
-        $current = AsFile::decode($owner->{$scope->column} ?? null)?->get($reference->variant);
         $issue = $this->issues($scope)->where('id', $reference->id);
 
-        if (! $reference->matches($current) || $present === true) {
+        if (! $reference->matchesCurrent($scope, lock: true) || $present === true) {
             if (! $known) {
                 return null;
             }

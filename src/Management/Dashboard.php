@@ -14,17 +14,25 @@ use Illuminate\Http\Response;
 use Illuminate\Pagination\Cursor;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
+use Illuminate\Support\Facades\Lang;
 use Illuminate\Support\Facades\Route;
 
 /** @internal */
 final readonly class Dashboard
 {
+    private const array PageSizes = ['10', '25', '50', '100'];
+
+    private const string DefaultPageSize = '25';
+
     public function __construct(private ManagedScopes $scopes) {}
 
     public static function routes(): void
     {
         Route::middleware('web')->prefix('filoquent')->name('filoquent.')->group(function (): void {
             Route::get('/', [self::class, 'index'])->name('dashboard');
+            Route::post('/{report}/{id}/temporary-url', [self::class, 'temporaryUrl'])
+                ->whereIn('report', ['quarantine', 'assetless'])
+                ->where('id', '[0-9a-f]{64}')->name('temporary-url');
             Route::post('/assetless/{id}/acknowledge', [self::class, 'acknowledge'])
                 ->where('id', '[0-9a-f]{64}')->name('assetless.acknowledge');
         });
@@ -37,30 +45,24 @@ final readonly class Dashboard
         $connection = $this->connection($request, $connections);
         $reviewed = $request->boolean('reviewed');
         $filters = $this->filters($request, $connection);
+        $perPage = $filters['per_page'] ?? self::DefaultPageSize;
         $sortByDisk = isset($filters['q']) && ! isset($filters['disk']);
         $quarantinePosition = $this->position($request, 'quarantine', $sortByDisk);
         $assetlessPosition = $this->position($request, 'assetless', $sortByDisk);
         $owners = [];
         foreach ($this->scopes->all() as $scope) {
-            $owners[$scope->revision] = $scope->model.'::'.$scope->column;
+            if ($scope->connection === $connection) {
+                $owners[$scope->revision] = $scope->model.'::'.$scope->column;
+            }
         }
 
         try {
             $quarantineQuery = $connection->table('filoquent_quarantine')->useWritePdo();
             $assetlessQuery = $connection->table('filoquent_assetless')->useWritePdo();
 
-            foreach ([[$quarantineQuery, $quarantinePosition], [$assetlessQuery, $assetlessPosition]] as [$query, $position]) {
+            foreach ([$quarantineQuery, $assetlessQuery] as $query) {
                 if (isset($filters['q'])) {
                     FindingSearch::apply($connection, $query, $filters['q']);
-                }
-
-                if ($sortByDisk) {
-                    $query->orderBy('disk');
-
-                    if ($position !== null) {
-                        // Give the planner a composite range in addition to Laravel's expanded cursor predicate.
-                        $query->whereRowValues(['disk', 'id'], $position->pointsToNextItems() ? '>' : '<', $position->parameters(['disk', 'id']));
-                    }
                 }
 
                 if (isset($filters['disk'])) {
@@ -72,10 +74,6 @@ final readonly class Dashboard
                 }
             }
 
-            $quarantine = $quarantineQuery->orderBy('id')
-                ->cursorPaginate(25, ['id', 'disk', 'path', 'checks', 'last_absent_on', 'authorized'], 'quarantine', $quarantinePosition)
-                ->appends($filters + ['assetless' => $assetlessPosition?->encode()])->fragment('quarantine');
-
             $assetlessQuery->whereRaw('('.FindingSearch::REVIEWED.') = ?', [(int) $reviewed]);
 
             if ($connection->getDriverName() === 'mysql' && ! isset($filters['q']) && ! isset($filters['disk'])) {
@@ -83,23 +81,59 @@ final readonly class Dashboard
                 $assetlessQuery->forceIndex('filoquent_assetless_reviewed');
             }
 
+            $quarantineTotal = $quarantineQuery->count();
+            $assetlessTotal = $assetlessQuery->count();
+
+            if ($sortByDisk) {
+                foreach ([[$quarantineQuery, $quarantinePosition], [$assetlessQuery, $assetlessPosition]] as [$query, $position]) {
+                    $query->orderBy('disk');
+
+                    if ($position !== null) {
+                        // Give the planner a composite range in addition to Laravel's expanded cursor predicate.
+                        $query->whereRowValues(['disk', 'id'], $position->pointsToNextItems() ? '>' : '<', $position->parameters(['disk', 'id']));
+                    }
+                }
+            }
+
+            $quarantine = $quarantineQuery->orderBy('id')
+                ->cursorPaginate((int) $perPage, ['id', 'route', 'disk', 'path', 'checks', 'last_absent_on', 'authorized'], 'quarantine', $quarantinePosition)
+                ->appends($filters + ['assetless' => $assetlessPosition?->encode()])->fragment('quarantine');
+
             $assetless = $assetlessQuery->orderBy('id')
-                ->cursorPaginate(25, ['id', 'route', 'owner', 'variant', 'disk', 'path', 'last_seen_at', 'acknowledged_at'], 'assetless', $assetlessPosition)
+                ->cursorPaginate((int) $perPage, ['id', 'route', 'owner', 'variant', 'disk', 'path', 'last_seen_at', 'acknowledged_at'], 'assetless', $assetlessPosition)
                 ->appends($filters + ['quarantine' => $quarantinePosition?->encode()])->fragment('missing-files');
         } catch (QueryException) {
-            abort(503, 'Filoquent maintenance data is unavailable on this connection.');
+            abort(503, __('filoquent::management.maintenance_unavailable'));
         }
 
         return response()->view('filoquent::management', [
+            'language' => Lang::hasForLocale('filoquent::management.storage_maintenance') ? app()->getLocale() : app()->getFallbackLocale(),
             'brandIcon' => 'data:image/svg+xml;base64,'.base64_encode((string) file_get_contents(__DIR__.'/../../logo/filoquent-icon.svg')),
             'connections' => $connections,
             'activeConnection' => $connection->getName(),
             'owners' => $owners,
+            'pageSizes' => self::PageSizes,
+            'perPage' => $perPage,
             'quarantine' => $quarantine,
+            'quarantineTotal' => $quarantineTotal,
             'assetless' => $assetless,
+            'assetlessTotal' => $assetlessTotal,
             'reviewed' => $reviewed,
             'filters' => $filters,
         ])->header('Cache-Control', 'private, no-store');
+    }
+
+    public function temporaryUrl(Request $request, string $report, string $id, FindingLink $links): RedirectResponse
+    {
+        $this->authorize();
+        $connection = $this->connection($request, $this->connections());
+        $url = $links->url($connection, $report, $id);
+        abort_if($url === null, 409, __('filoquent::management.temporary_url_unavailable'));
+
+        return redirect()->away($url, 303, [
+            'Cache-Control' => 'private, no-store',
+            'Referrer-Policy' => 'no-referrer',
+        ]);
     }
 
     public function acknowledge(Request $request, string $id): RedirectResponse
@@ -116,14 +150,14 @@ final readonly class Dashboard
             ]);
             abort_if($updated === 0 && ! $issue->exists(), 404);
         } catch (QueryException) {
-            abort(503, 'Filoquent maintenance data is unavailable on this connection.');
+            abort(503, __('filoquent::management.maintenance_unavailable'));
         }
 
         return to_route('filoquent.dashboard', $filters)->withFragment('missing-files')
-            ->with('filoquent_status', 'Missing file acknowledged.');
+            ->with('filoquent_status', __('filoquent::management.missing_file_acknowledged'));
     }
 
-    /** @return array{connection: string, reviewed?: string, q?: string, disk?: string} */
+    /** @return array{connection: string, reviewed?: string, q?: string, disk?: string, per_page?: string} */
     private function filters(Request $request, Connection $connection): array
     {
         $filters = ['connection' => $connection->getName()];
@@ -135,6 +169,12 @@ final readonly class Dashboard
         // The web stack trims query inputs. A storage key or disk name may begin with a space.
         $queryString = $request->server('QUERY_STRING');
         parse_str(is_string($queryString) ? $queryString : '', $input);
+
+        if (isset($input['per_page'])) {
+            abort_unless(in_array($input['per_page'], self::PageSizes, true), 400);
+            $filters['per_page'] = $input['per_page'];
+        }
+
         foreach (['q' => 8192, 'disk' => 255] as $name => $limit) {
             $value = $input[$name] ?? null;
 

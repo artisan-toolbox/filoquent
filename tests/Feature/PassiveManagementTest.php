@@ -71,6 +71,52 @@ function managementManifest(string $path, string $filesystem = 'local'): string
     return json_encode(['original' => ['filesystem' => $filesystem, 'path' => $path, 'default' => true]], JSON_THROW_ON_ERROR);
 }
 
+it('renders the maintenance dashboard in the application language', function (string $locale, string $language, string $title, string $search, string $empty): void {
+    app()->instance('env', 'local');
+    app()->setLocale($locale);
+    app()->setFallbackLocale('en');
+
+    $this->get(route('filoquent.dashboard'))
+        ->assertOk()
+        ->assertSee('name="per_page"', false)
+        ->assertSee('value="25" selected', false)
+        ->assertSee('<html lang="'.$language.'">', false)
+        ->assertSee('<title>'.$title.' · Filoquent</title>', false)
+        ->assertSee('<h1>'.$title.'</h1>', false)
+        ->assertSee('aria-label="'.$search.'"', false)
+        ->assertSee($empty)
+        ->assertDontSee('filoquent::management.');
+})->with([
+    'English' => ['en', 'en', 'Storage maintenance', 'Search maintenance findings', 'No files are in quarantine.'],
+    'Spanish' => ['es', 'es', 'Mantenimiento del almacenamiento', 'Buscar incidencias de mantenimiento', 'No hay archivos en cuarentena.'],
+    'Brazilian Portuguese' => ['pt_BR', 'pt-BR', 'Manutenção do armazenamento', 'Pesquisar ocorrências de manutenção', 'Nenhum arquivo está em quarentena.'],
+    'English fallback' => ['fr', 'en', 'Storage maintenance', 'Search maintenance findings', 'No files are in quarantine.'],
+]);
+
+it('localizes the missing file action and its confirmation while preserving file details', function (): void {
+    app()->instance('env', 'local');
+    app()->setLocale('pt_BR');
+    $id = str_repeat('a', 64);
+    DB::table('filoquent_assetless')->insert([
+        'id' => $id, 'route' => str_repeat('b', 64), 'owner' => '42', 'variant' => 'original',
+        'disk' => 'local', 'path' => 'uploads/A&B.png', 'first_seen_at' => now(), 'last_seen_at' => now(),
+    ]);
+
+    $this->get(route('filoquent.dashboard'))
+        ->assertOk()
+        ->assertSee('0 ocorrências no total')
+        ->assertSee('1 ocorrência no total')
+        ->assertSee('1 ocorrência nesta página')
+        ->assertSee('aria-label="Marcar uploads/A&amp;B.png do proprietário 42, variante original, como revisado"', false)
+        ->assertSee('Marcar como revisado');
+
+    $token = str_repeat('t', 40);
+    $this->withSession(['_token' => $token])
+        ->post(route('filoquent.assetless.acknowledge', ['id' => $id]), ['_token' => $token])
+        ->assertRedirect()
+        ->assertSessionHas('filoquent_status', 'Arquivo ausente marcado como revisado.');
+});
+
 it('acknowledges an exact missing asset on a soft-deleted owner and clears the finding when that object returns', function (): void {
     app()->instance('env', 'local');
     $id = DB::table('management_documents')->insertGetId([
@@ -289,6 +335,7 @@ it('finds literal filenames and full paths on the selected disk without selectin
 
 it('pages both reports independently while retaining filters and acknowledgements', function (): void {
     app()->instance('env', 'local');
+    app()->setLocale('es');
     $candidates = $missing = [];
     for ($i = 1; $i <= 56; $i++) {
         $row = [
@@ -312,13 +359,20 @@ it('pages both reports independently while retaining filters and acknowledgement
     $filters = ['connection' => DB::getDefaultConnection(), 'q' => 'cover.png', 'disk' => 'local'];
     DB::connection()->enableQueryLog();
     $first = $this->get(route('filoquent.dashboard', $filters))->assertOk()
+        ->assertSee('56 incidencias en total')
+        ->assertSee('50 incidencias en total')
+        ->assertSee('25 incidencias en esta página')
+        ->assertSee('aria-label="Páginas de cuarentena"', false)
+        ->assertSee('Página siguiente')
         ->assertSee('uploads/25/cover.png')->assertDontSee('uploads/26/cover.png');
     $tableQueries = collect(DB::connection()->getQueryLog())->pluck('query')->filter(
         static fn (string $query): bool => str_contains($query, 'filoquent_quarantine') || str_contains($query, 'filoquent_assetless'),
     );
-    expect($tableQueries)->toHaveCount(2);
-    foreach ($tableQueries as $query) {
-        expect(strtolower($query))->toContain('limit 26')->not->toContain('count(', 'offset');
+    expect($tableQueries)->toHaveCount(4);
+    $counts = $tableQueries->filter(static fn (string $query): bool => str_contains(strtolower($query), 'count('));
+    expect($counts)->toHaveCount(2);
+    foreach ($tableQueries->diff($counts) as $query) {
+        expect(strtolower($query))->toContain('limit 26')->not->toContain('offset');
     }
 
     $nextQuarantine = $first->viewData('quarantine')->nextPageUrl();
@@ -328,7 +382,9 @@ it('pages both reports independently while retaining filters and acknowledgement
         ->and($secondQuarantine->viewData('assetless')->items()[0]->path)->toBe('uploads/1/cover.png');
     $nextMissing = $secondQuarantine->viewData('assetless')->nextPageUrl();
     $this->assertIsString($nextMissing);
-    $secondBoth = $this->get($nextMissing)->assertOk()->assertSee('uploads/26/cover.png')->assertDontSee('uploads/1/cover.png');
+    $secondBoth = $this->get($nextMissing)->assertOk()
+        ->assertSee('56 incidencias en total')->assertSee('50 incidencias en total')
+        ->assertSee('uploads/26/cover.png')->assertDontSee('uploads/1/cover.png');
     expect($secondBoth->viewData('quarantine')->items()[0]->path)->toBe('uploads/26/cover.png')
         ->and($secondBoth->viewData('assetless')->items()[0]->path)->toBe('uploads/26/cover.png')
         ->and($secondBoth->viewData('filters'))->toEqual($filters);
@@ -339,12 +395,29 @@ it('pages both reports independently while retaining filters and acknowledgement
         ->and($back->viewData('assetless')->items()[0]->path)->toBe('uploads/1/cover.png');
 
     $reviewed = $this->get(route('filoquent.dashboard', ['reviewed' => '1'] + $filters))->assertOk();
+    $reviewed->assertSee('Fecha de revisión (UTC)')->assertSee('6 incidencias en esta página');
     expect($reviewed->viewData('assetless')->count())->toBe(6);
+    $this->get(route('filoquent.dashboard', ['per_page' => 10, 'q' => 'cover.png']))
+        ->assertOk()->assertSee('value="10" selected', false)
+        ->assertSee('uploads/10/cover.png')->assertDontSee('uploads/11/cover.png')
+        ->assertSee('per_page=10')->assertSee('50 incidencias en total');
+    $this->get(route('filoquent.dashboard', ['per_page' => 50, 'q' => 'uploads/25/cover.png']))
+        ->assertOk()->assertSee('value="50" selected', false)
+        ->assertSee('1 incidencia en total')->assertSee('1 incidencia en esta página');
+    $this->get(route('filoquent.dashboard', ['disk' => 'other']))
+        ->assertOk()->assertSee('0 incidencias en total')->assertDontSee('uploads/1/cover.png');
+    $this->get(route('filoquent.dashboard', ['per_page' => 100] + $filters))
+        ->assertOk()->assertSee('uploads/56/cover.png')->assertSee('56 incidencias en esta página');
     $token = str_repeat('t', 40);
     $this->withSession(['_token' => $token])->post(route('filoquent.assetless.acknowledge', ['id' => $missing[25]['id']] + $filters), ['_token' => $token])
         ->assertRedirect(route('filoquent.dashboard', $filters).'#missing-files');
     expect(DB::table('filoquent_assetless')->whereNotNull('acknowledged_at')->count())->toBe(7);
 });
+
+it('rejects unsupported page sizes before querying the reports', function (mixed $size): void {
+    app()->instance('env', 'local');
+    $this->get(route('filoquent.dashboard', ['per_page' => $size]))->assertBadRequest();
+})->with([0, -1, 11, 101, '25x', [['25']]]);
 
 it('rejects malformed cursors and unknown connections after checking access', function (): void {
     $badCursor = (new Cursor(['path' => 'unrelated']))->encode();

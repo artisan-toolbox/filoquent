@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Features
+
+- Choose 10, 25, 50, or 100 items per page on the maintenance dashboard. Each report shows its filtered total and the model and column for each resolved route. Open a verified quarantine object or a restored file with a five-minute temporary URL on supported disks.
+- Localize the storage maintenance dashboard in English (`en`), Spanish (`es`), and Brazilian Portuguese (`pt_BR`). The dashboard uses Laravel's locale and fallback for both reports, accessible labels, and acknowledgement messages.
+
 ## [1.0.0-beta.10] - 2026-12-09
 
 ### Features

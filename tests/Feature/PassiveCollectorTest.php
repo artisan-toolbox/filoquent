@@ -10,10 +10,12 @@ use ArtisanToolbox\Filoquent\Support\ManagedScopes;
 use ArtisanToolbox\Filoquent\Tests\Fixtures\GcDocument;
 use ArtisanToolbox\Filoquent\Tests\TestCase;
 use Carbon\CarbonImmutable;
+use Illuminate\Contracts\Auth\Authenticatable;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Filesystem\AwsS3V3Adapter;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\Queue;
@@ -23,6 +25,7 @@ use League\Flysystem\FilesystemAdapter;
 
 beforeEach(function (): void {
     config([
+        'app.key' => 'base64:'.base64_encode(str_repeat('p', 32)),
         'filoquent.filesystem' => 'collector-test',
         'filoquent.maintenance.models' => [GcDocument::class],
         'filoquent.maintenance.signing_key' => 'collector-fixture-key-only',
@@ -53,6 +56,70 @@ it('discovers only owned orphaned files and keeps soft-deleted owners and unrela
         ->and(Artisan::call('filoquent:gc', ['--apply' => true]))->toBe(0)
         ->and(DB::table('filoquent_quarantine')->pluck('path')->all())->toBe([$lost]);
     Storage::disk('collector-test')->assertExists([$lost, $retained, $foreign]);
+});
+
+it('signs only a verified quarantine file on an authorized POST', function (): void {
+    app()->instance('env', 'production');
+    $this->travelTo(CarbonImmutable::parse('2026-01-01T02:30:00Z'));
+    $owner = GcDocument::query()->create(['attachment' => __FILE__]);
+    $path = passiveCollectorPath($owner);
+    $owner->forceDelete();
+    expect(Artisan::call('filoquent:gc', ['--apply' => true]))->toBe(0);
+    $id = DB::table('filoquent_quarantine')->value('id');
+    $url = route('filoquent.temporary-url', ['report' => 'quarantine', 'id' => $id, 'connection' => DB::getDefaultConnection()]);
+    $token = str_repeat('t', 40);
+    $disk = Storage::disk('collector-test');
+    $disk->buildTemporaryUrlsUsing(function (string $key, DateTimeInterface $expires): string {
+        return 'https://files.example.test/'.$key.'?signature=private&expires='.$expires->getTimestamp();
+    });
+
+    $this->withSession(['_token' => $token])->post($url, ['_token' => $token])->assertForbidden();
+    Gate::define('viewFiloquent', static fn (?Authenticatable $user): bool => true);
+    $this->post($url)->assertStatus(419);
+    $this->get(route('filoquent.dashboard'))->assertOk()
+        ->assertSee('Temporary link (5 min)')
+        ->assertSee(GcDocument::class.'::attachment')->assertSee($url)->assertDontSee('signature=private');
+    $this->post($url, ['_token' => $token, 'disk' => 'other', 'path' => 'other.txt'])
+        ->assertStatus(303)
+        ->assertRedirect('https://files.example.test/'.$path.'?signature=private&expires='.now()->addMinutes(5)->timestamp)
+        ->assertHeaderContains('Cache-Control', 'no-store');
+
+    $disk->put($path, 'replaced');
+    $this->post($url, ['_token' => $token])->assertStatus(409)->assertHeaderMissing('Location');
+    $disk->delete($path);
+    $this->post($url, ['_token' => $token])->assertStatus(409);
+    DB::table('filoquent_quarantine')->where('id', $id)->delete();
+    $this->post($url, ['_token' => $token])->assertNotFound();
+});
+
+it('opens a restored file only while the missing finding matches the current owner variant', function (): void {
+    app()->instance('env', 'local');
+    $owner = GcDocument::query()->create(['attachment' => __FILE__]);
+    $path = passiveCollectorPath($owner);
+    $disk = Storage::disk('collector-test');
+    $disk->delete($path);
+    expect(Artisan::call('filoquent:health', ['--apply' => true]))->toBe(1);
+    $id = DB::table('filoquent_assetless')->value('id');
+    $url = route('filoquent.temporary-url', ['report' => 'assetless', 'id' => $id, 'connection' => DB::getDefaultConnection()]);
+    $this->get(route('filoquent.dashboard'))->assertOk()
+        ->assertSee('Check for restored file')
+        ->assertSee(GcDocument::class.'::attachment')->assertSee($url)->assertDontSee('expiration=');
+    $this->withSession(['_token' => str_repeat('t', 40)]);
+    $this->post($url, ['_token' => csrf_token()])->assertStatus(409)->assertHeaderMissing('Location');
+
+    $disk->put($path, 'restored');
+    $this->post($url, ['_token' => csrf_token()])->assertStatus(303)->assertRedirectContains($path)->assertHeaderContains('Cache-Control', 'no-store');
+    $disk->buildTemporaryUrlsUsing(function (): never {
+        throw new RuntimeException('private signature');
+    });
+    $this->post($url, ['_token' => csrf_token()])->assertStatus(409)->assertDontSee('private signature')->assertHeaderMissing('Location');
+    Storage::set('collector-test', Storage::createLocalDriver($disk->getConfig()));
+    $this->post($url, ['_token' => csrf_token()])->assertStatus(409)->assertHeaderMissing('Location');
+
+    Storage::fake('collector-test');
+    Storage::disk('collector-test')->put($path, 'restored');
+    DB::table('gc_documents')->where('id', $owner->getKey())->update(['attachment' => null]);
+    $this->post($url, ['_token' => csrf_token()])->assertStatus(409)->assertHeaderMissing('Location');
 });
 
 it('restarts the streak after a missed date and counts a retry only once', function (): void {

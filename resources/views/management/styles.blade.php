@@ -55,6 +55,7 @@
     .report { scroll-margin-top: 1rem; margin-bottom: 1.5rem; background: var(--panel); border: 1px solid var(--line); border-radius: .9rem; overflow: clip; }
     .report-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: .7rem 1rem; padding: 1.15rem; border-bottom: 1px solid var(--line); }
     h2 { font-size: 1.45rem; font-weight: 680; line-height: 1.2; letter-spacing: -.045em; }
+    .total { display: inline-block; margin-left: .45rem; font-size: .8rem; font-weight: 550; color: var(--muted); letter-spacing: normal; }
     .report-heading p { margin-top: .25rem; font-size: .86rem; }
     .switch { display: inline-flex; padding: .18rem; border: 1px solid var(--line); border-radius: .65rem; background: var(--soft); }
     .switch a { display: inline-flex; align-items: center; min-height: 2.5rem; border-radius: .45rem; padding: .3rem .75rem; color: var(--muted); font-size: .83rem; text-decoration: none; }
@@ -85,10 +86,13 @@
     .report-footer nav { gap: .4rem; flex-wrap: wrap; }
     .empty { display: grid; gap: .25rem; justify-items: start; padding: 1.75rem 1.15rem; font-size: .9rem; }
     .empty strong { font-weight: 600; color: var(--text); }
-    @media (max-width: 29rem) { .workspace { display: none; } }
+    @media (max-width: 29rem) {
+        .workspace { display: none; }
+        .detail { grid-column: 1 / -1; }
+    }
     @media (min-width: 46rem) {
         .shell { width: min(100% - 4rem, 76rem); }
-        .filters { flex-wrap: nowrap; } .filters .search-field { flex-basis: 11rem; }
+        .filters .search-field { flex-basis: 16rem; }
         .report-heading { padding: 1.4rem 1.55rem; }
         .finding { padding: .85rem 1.55rem; grid-template-columns: minmax(0, 2.4fr) minmax(0, 1.4fr) minmax(0, 1fr) minmax(0, 1fr); align-items: center; gap: 1rem; }
         .file, .action { grid-column: auto; }

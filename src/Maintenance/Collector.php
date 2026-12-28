@@ -385,7 +385,7 @@ final readonly class Collector
         throw_if($scope->connection->transactionLevel() !== 0, FiloquentException::class, 'Filoquent maintenance requires a writer outside a transaction.');
     }
 
-    private function assertCandidate(ManagedScope $scope, stdClass $row): void
+    public function assertCandidate(ManagedScope $scope, stdClass $row): void
     {
         throw_unless(is_string($row->proof) && $row->proof !== '' && is_string($row->path) && is_string($row->upload)
             && $row->disk === $scope->disk && $row->id === $this->id($scope, $row->path)

@@ -30,6 +30,7 @@ class FiloquentServiceProvider extends ServiceProvider
         $migrations = __DIR__.'/../database/migrations';
         $this->loadMigrationsFrom($migrations);
         $this->loadViewsFrom(__DIR__.'/../resources/views', 'filoquent');
+        $this->loadTranslationsFrom(__DIR__.'/../lang', 'filoquent');
         $this->loadRoutesFrom(__DIR__.'/../routes/web.php');
 
         if (! $this->app->runningInConsole()) {
