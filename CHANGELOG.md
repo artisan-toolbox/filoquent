@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.0.0] - 2026-12-28
+
+### Features
+
+- **Localize the maintenance dashboard and add verified file links** (`56f9018`)
+  The maintenance dashboard now follows Laravel’s locale and fallback settings, ships English, Spanish, and Brazilian Portuguese translations, and sets the HTML language tag. Both reports localize their controls, accessibility labels, empty states, counts, and acknowledgement messages. They show filtered totals alongside the current page counts and support page sizes of 10, 25, 50, or 100, with 25 as the default. Pagination retains the active filters and page size, keeps each report’s cursor independent, and rejects invalid page sizes with HTTP 400. Owner labels are scoped to the selected connection, quarantine rows show the resolved model or an unresolved-route label, and the layout better accommodates narrow screens and wrapping filters. Authorized, CSRF-protected actions open five-minute temporary URLs on supported disks for verified quarantine objects or restored files still referenced by the original owner and variant. URLs are generated on demand rather than embedded in the dashboard. Successful requests redirect with HTTP 303 and no-store and no-referrer headers; unknown findings return HTTP 404, and links that cannot be verified or generated return a localized HTTP 409. The change also makes the collector’s candidate assertion public without changing its validation, documents resolved-route details and translation overrides, and adds feature coverage for localization, acknowledgement, escaped file details, and offset-free pagination. Custom dashboard or report Blade overrides may need to pass the new `total` argument and provide `$activeConnection` for the file actions. Package translations can be overridden in `lang/vendor/filoquent/{locale}/management.php`.
+
 ## Unreleased
 
 ### Features
